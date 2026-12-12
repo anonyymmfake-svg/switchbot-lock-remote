@@ -16,6 +16,7 @@ export const XDK_BLE_TX_CHAR_UUID = '1ed9e2c0-266f-11e6-850b-0002a5d5c51b'; // N
 export const XDK_BLE_RX_CHAR_UUID = '0c68d100-266f-11e6-b388-0002a5d5c51b'; // Write  (iPhone -> XDK)
 
 const VALID_EVENTS = new Set<XdkEventCode>([
+  'MOV',
   'B1S',
   'B1L',
   'B2S',
@@ -61,6 +62,23 @@ export function parseXdkPacket(rawInput: string): ParsedXdkPacket {
         temperatureC: Number.isFinite(t) ? t : null,
         humidityPct: Number.isFinite(h) ? h : null,
         lightLux: Number.isFinite(l) ? l : null,
+        updatedAt: new Date().toISOString(),
+      },
+      raw,
+    };
+  }
+
+  if (raw.startsWith('P:')) {
+    const parts = raw.slice(2).split(',');
+    const p = parts[0] !== undefined ? parseFloat(parts[0]) : NaN;
+    const m = parts[1] !== undefined ? parseFloat(parts[1]) : NaN;
+    const n = parts[2] !== undefined ? parseFloat(parts[2]) : NaN;
+    return {
+      kind: 'telemetry',
+      patch: {
+        pressureHpa: Number.isFinite(p) ? p : null,
+        accelDeltaMg: Number.isFinite(m) ? m : null,
+        noiseMv: Number.isFinite(n) ? n : null,
         updatedAt: new Date().toISOString(),
       },
       raw,

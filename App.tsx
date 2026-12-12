@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -21,6 +21,7 @@ import {
 import {
   requestNotificationPermission,
   sendLockscreenShortcutNotification,
+  sendMotionAlarmNotification,
 } from './src/services/notifications';
 import {
   formatShortcutInput,
@@ -34,7 +35,6 @@ import {
   saveLogs,
   saveRules,
   saveSettings,
-  saveThresholds,
 } from './src/storage';
 import { COLORS, getEventMeta } from './src/theme';
 import {
@@ -57,9 +57,9 @@ import { ConnectScreen } from './src/screens/ConnectScreen';
 import { LogScreen } from './src/screens/LogScreen';
 import { SetupScreen } from './src/screens/SetupScreen';
 
-const TABS: { key: TabKey; label: string; icon: IoniconName; activeIcon: IoniconName }[] = [
-  { key: 'remote', label: 'Remote', icon: 'layers-outline', activeIcon: 'layers' },
-  { key: 'sensors', label: 'Sensoren', icon: 'pulse-outline', activeIcon: 'pulse' },
+const ALL_TABS: { key: TabKey; label: string; icon: IoniconName; activeIcon: IoniconName }[] = [
+  { key: 'live', label: 'Live', icon: 'pulse-outline', activeIcon: 'pulse' },
+  { key: 'remote', label: 'Kurzbefehle', icon: 'layers-outline', activeIcon: 'layers' },
   { key: 'connect', label: 'Verbinden', icon: 'bluetooth-outline', activeIcon: 'bluetooth' },
   { key: 'log', label: 'Log', icon: 'document-text-outline', activeIcon: 'document-text' },
   { key: 'setup', label: 'Setup', icon: 'settings-outline', activeIcon: 'settings' },
@@ -81,7 +81,7 @@ async function triggerHaptic(type: 'light' | 'medium' | 'error' = 'medium') {
 
 function MainApp() {
   const [hydrated, setHydrated] = useState(false);
-  const [activeTab, setActiveTab] = useState<TabKey>('remote');
+  const [activeTab, setActiveTab] = useState<TabKey>('live');
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [rules, setRules] = useState<ShortcutRule[]>(DEFAULT_RULES);
@@ -93,16 +93,19 @@ function MainApp() {
   const [discoveredDevices, setDiscoveredDevices] = useState<BleDiscoveredDevice[]>([]);
   const [bleError, setBleError] = useState<string | null>(null);
   const [lastEvent, setLastEvent] = useState<LastEventBanner | null>(null);
+  const [lastMotionAt, setLastMotionAt] = useState<string | null>(null);
 
   const [telemetry, setTelemetry] = useState<SensorTelemetry>({
-    temperatureC: 22.8,
-    humidityPct: 47,
-    lightLux: 185,
-    batteryPct: 92,
+    temperatureC: null,
+    humidityPct: null,
+    pressureHpa: null,
+    lightLux: null,
+    accelDeltaMg: null,
+    noiseMv: null,
+    batteryPct: null,
     updatedAt: null,
   });
 
-  // Refs for BLE callbacks
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const rulesRef = useRef(rules);
@@ -115,7 +118,23 @@ function MainApp() {
   connectionStateRef.current = connectionState;
 
   const cooldownMapRef = useRef<Record<string, number>>({});
+  const lastMotionNotifAtRef = useRef<number>(0);
   const appStateRef = useRef(AppState.currentState);
+
+  const visibleTabs = useMemo(
+    () =>
+      ALL_TABS.filter((t) =>
+        t.key === 'remote' ? settings.shortcutsFeatureEnabled : true
+      ),
+    [settings.shortcutsFeatureEnabled]
+  );
+
+  // If Shortcuts feature gets turned off while on remote tab, return to Live
+  useEffect(() => {
+    if (!settings.shortcutsFeatureEnabled && activeTab === 'remote') {
+      setActiveTab('live');
+    }
+  }, [settings.shortcutsFeatureEnabled, activeTab]);
 
   useEffect(() => {
     void requestNotificationPermission();
@@ -126,7 +145,7 @@ function MainApp() {
       const data = response.notification.request.content.data as
         | { shortcutName?: string; inputText?: string }
         | undefined;
-      if (data?.shortcutName) {
+      if (data?.shortcutName && settingsRef.current.shortcutsFeatureEnabled) {
         void runAppleShortcut(data.shortcutName, data.inputText);
       }
     });
@@ -191,7 +210,6 @@ function MainApp() {
 
       let anySuccess = false;
 
-      // 1) HTTP Webhook (works 100% in background even with locked iPhone!)
       if (wantsWebhook && rule.webhookUrl?.trim()) {
         const whRes = await triggerWebhook(
           rule.webhookUrl,
@@ -211,7 +229,7 @@ function MainApp() {
         } else {
           appendLog(
             'error',
-            `Webhook fehlgeschlagen`,
+            'Webhook fehlgeschlagen',
             whRes.error || 'Unbekannter Fehler',
             false
           );
@@ -221,7 +239,6 @@ function MainApp() {
         }
       }
 
-      // 2) Apple Shortcut (foreground: instant; background/locked: lockscreen tap notification)
       if (wantsShortcut && rule.shortcutName.trim()) {
         const isForeground = isManualTest || appStateRef.current === 'active';
         if (isForeground) {
@@ -284,7 +301,35 @@ function MainApp() {
       const logCat: LogCategory = meta.category === 'button' ? 'button' : 'sensor';
       appendLog(logCat, `XDK Event: ${meta.title}`, `${sourceLabel} (${code})`, true);
 
-      if (!settingsRef.current.globalShortcutEnabled) return;
+      // Dedicated Motion Alarm handling (always works when motionAlarmEnabled is on!)
+      if (
+        (code === 'MOV' || code === 'SHK' || code === 'TAP') &&
+        settingsRef.current.motionAlarmEnabled
+      ) {
+        const now = Date.now();
+        setLastMotionAt(new Date(now).toISOString());
+        void triggerHaptic('error');
+        if (
+          settingsRef.current.motionNotifyOnPhone &&
+          now - lastMotionNotifAtRef.current >= 4000
+        ) {
+          lastMotionNotifAtRef.current = now;
+          const t = telemetryRef.current;
+          const extra =
+            t.temperatureC != null ? ` (${t.temperatureC.toFixed(1)} °C)` : '';
+          void sendMotionAlarmNotification(
+            `Bewegung am Bosch XDK 110 erkannt${extra}`
+          );
+        }
+      }
+
+      // Shortcuts/Webhooks only run when the user enabled the Shortcuts feature in Setup
+      if (
+        !settingsRef.current.shortcutsFeatureEnabled ||
+        !settingsRef.current.globalShortcutEnabled
+      ) {
+        return;
+      }
 
       const matching = rulesRef.current.filter((r) => {
         if (!r.enabled || r.eventCode !== code) return false;
@@ -314,22 +359,6 @@ function MainApp() {
         setTelemetry((prev) => {
           const next: SensorTelemetry = { ...prev, ...packet.patch };
           telemetryRef.current = next;
-
-          // Optional in-app threshold evaluation
-          const th = thresholdsRef.current;
-          if (th.evaluateInApp) {
-            if (next.lightLux != null && next.lightLux < th.darkBelowLux) {
-              handleIncomingEvent('DRK', `Licht ${Math.round(next.lightLux)} lx`);
-            } else if (next.lightLux != null && next.lightLux > th.brightAboveLux) {
-              handleIncomingEvent('BRT', `Licht ${Math.round(next.lightLux)} lx`);
-            }
-            if (next.temperatureC != null && next.temperatureC > th.tempAboveC) {
-              handleIncomingEvent('TMP', `Temp ${next.temperatureC.toFixed(1)} °C`);
-            }
-            if (next.humidityPct != null && next.humidityPct > th.humidityAbovePct) {
-              handleIncomingEvent('HUM', `Feuchte ${Math.round(next.humidityPct)} %`);
-            }
-          }
           return next;
         });
         return;
@@ -346,6 +375,17 @@ function MainApp() {
     [handleIncomingEvent]
   );
 
+  const syncAlarmConfigToXdk = useCallback(async (armed: boolean, sensitivityMg: number) => {
+    if (connectionStateRef.current !== 'connected') return;
+    try {
+      await xdkBle.sendCommand(armed ? 'M:1' : 'M:0');
+      await new Promise((r) => setTimeout(r, 150));
+      await xdkBle.sendCommand(`S:${Math.round(sensitivityMg)}`);
+    } catch {
+      // ignore sync errors
+    }
+  }, []);
+
   const connectToDevice = useCallback(
     async (deviceId: string, fallbackName: string) => {
       setBleError(null);
@@ -359,11 +399,17 @@ function MainApp() {
             appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
           },
           (debugMsg, isErr) => {
-            appendLog(isErr ? 'error' : 'ble', isErr ? 'BLE Hinweis' : 'BLE Notify', debugMsg, !isErr);
+            appendLog(
+              isErr ? 'error' : 'ble',
+              isErr ? 'BLE Hinweis' : 'BLE Notify',
+              debugMsg,
+              !isErr
+            );
           }
         );
         setConnectedDeviceName(res.name || fallbackName);
         setConnectionState('connected');
+        connectionStateRef.current = 'connected';
         setSettings((prev) => {
           const next = {
             ...prev,
@@ -375,7 +421,11 @@ function MainApp() {
           return next;
         });
         appendLog('ble', `Verbunden: ${res.name}`, `BLE ID: ${res.id}`, true);
-        // Request initial sensor reading
+        // Sync motion alarm state + sensitivity & request fresh sensors
+        await syncAlarmConfigToXdk(
+          settingsRef.current.motionAlarmEnabled,
+          settingsRef.current.motionSensitivityMg
+        );
         try {
           await xdkBle.sendCommand('PING');
         } catch {
@@ -388,10 +438,9 @@ function MainApp() {
         appendLog('error', 'BLE-Verbindung fehlgeschlagen', msg, false);
       }
     },
-    [appendLog, handlePacket]
+    [appendLog, handlePacket, syncAlarmConfigToXdk]
   );
 
-  // Initial load from AsyncStorage
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -464,9 +513,12 @@ function MainApp() {
         void triggerHaptic('light');
         if (cmd === 'PING') {
           setTelemetry({
-            temperatureC: Number((21.5 + Math.random() * 4).toFixed(1)),
+            temperatureC: Number((21.8 + Math.random() * 4).toFixed(1)),
             humidityPct: Math.round(42 + Math.random() * 18),
-            lightLux: Math.round(50 + Math.random() * 350),
+            pressureHpa: Math.round(1008 + Math.random() * 14),
+            lightLux: Math.round(40 + Math.random() * 380),
+            accelDeltaMg: Math.round(Math.random() * 90),
+            noiseMv: Math.round(12 + Math.random() * 60),
             batteryPct: 88,
             updatedAt: new Date().toISOString(),
           });
@@ -481,7 +533,7 @@ function MainApp() {
         appendLog('ble', `XDK Befehl: ${label}`, `Gesendet: "${cmd}"`, true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Senden fehlgeschlagen';
-        appendLog('error', `XDK Befehl fehlgeschlagen`, msg, false);
+        appendLog('error', 'XDK Befehl fehlgeschlagen', msg, false);
         Alert.alert('Nicht verbunden', msg);
       }
     },
@@ -496,17 +548,32 @@ function MainApp() {
     });
   }, []);
 
+  const handleToggleMotionAlarm = useCallback(
+    (enabled: boolean) => {
+      handleUpdateSettings({ motionAlarmEnabled: enabled });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          enabled ? 'M:1' : 'M:0',
+          enabled ? 'Bewegungsalarm scharf' : 'Bewegungsalarm aus'
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleChangeSensitivity = useCallback(
+    (mg: number) => {
+      handleUpdateSettings({ motionSensitivityMg: mg });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(`S:${mg}`, `Empfindlichkeit ${mg} mg`);
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
   const handleSaveRules = useCallback((next: ShortcutRule[]) => {
     setRules(next);
     void saveRules(next);
-  }, []);
-
-  const handleUpdateThresholds = useCallback((patch: Partial<SensorThresholds>) => {
-    setThresholds((prev) => {
-      const next = { ...prev, ...patch };
-      void saveThresholds(next);
-      return next;
-    });
   }, []);
 
   const handleClearLogs = useCallback(() => {
@@ -523,6 +590,7 @@ function MainApp() {
     setThresholds(DEFAULT_THRESHOLDS);
     setLogs([]);
     setLastEvent(null);
+    setLastMotionAt(null);
   }, []);
 
   if (!hydrated) {
@@ -530,7 +598,7 @@ function MainApp() {
       <SafeAreaView style={styles.loadingScreen}>
         <StatusBar style="light" />
         <ActivityIndicator size="large" color={COLORS.primary} />
-        <Text style={styles.loadingText}>XDK Shortcut Remote wird geladen…</Text>
+        <Text style={styles.loadingText}>XDK Monitor wird geladen…</Text>
       </SafeAreaView>
     );
   }
@@ -546,10 +614,10 @@ function MainApp() {
             <Ionicons name="hardware-chip" size={18} color={COLORS.primary} />
           </View>
           <View>
-            <Text style={styles.brandTitle}>XDK Shortcut Remote</Text>
+            <Text style={styles.brandTitle}>XDK Live & Alarm</Text>
             <Text style={styles.brandSub}>
               {settings.demoMode
-                ? 'Demo-Simulator'
+                ? 'Demo-Modus'
                 : connectionState === 'connected'
                 ? `BLE: ${connectedDeviceName}`
                 : 'Bosch XDK 110 • Getrennt'}
@@ -595,7 +663,22 @@ function MainApp() {
 
       {/* Active Screen */}
       <View style={styles.content}>
-        {activeTab === 'remote' && (
+        {activeTab === 'live' && (
+          <SensorsScreen
+            settings={settings}
+            connectionState={connectionState}
+            connectedDeviceName={connectedDeviceName}
+            telemetry={telemetry}
+            lastMotionAt={lastMotionAt}
+            onToggleMotionAlarm={handleToggleMotionAlarm}
+            onToggleMotionNotify={(v) => handleUpdateSettings({ motionNotifyOnPhone: v })}
+            onChangeSensitivity={handleChangeSensitivity}
+            onClearMotionAlert={() => setLastMotionAt(null)}
+            onRequestPing={() => void handleSendXdkCommand('PING', 'Sensor-Ping')}
+            onGoConnect={() => setActiveTab('connect')}
+          />
+        )}
+        {activeTab === 'remote' && settings.shortcutsFeatureEnabled && (
           <RemoteScreen
             settings={settings}
             connectionState={connectionState}
@@ -606,16 +689,6 @@ function MainApp() {
             onTestRule={(rule) => void executeRule(rule, true)}
             onToggleGlobal={(v) => handleUpdateSettings({ globalShortcutEnabled: v })}
             onGoConnect={() => setActiveTab('connect')}
-          />
-        )}
-        {activeTab === 'sensors' && (
-          <SensorsScreen
-            demoMode={settings.demoMode}
-            telemetry={telemetry}
-            thresholds={thresholds}
-            onUpdateThresholds={handleUpdateThresholds}
-            onSimulateEvent={(code) => handleIncomingEvent(code, 'Simulator')}
-            onRequestPing={() => void handleSendXdkCommand('PING', 'Sensor-Ping')}
           />
         )}
         {activeTab === 'connect' && (
@@ -645,9 +718,9 @@ function MainApp() {
         )}
       </View>
 
-      {/* Bottom 5-Tab Bar */}
+      {/* Bottom Tab Bar (4 tabs by default; 5th tab "Kurzbefehle" appears when enabled in Setup) */}
       <View style={styles.tabBar}>
-        {TABS.map((t) => {
+        {visibleTabs.map((t) => {
           const active = activeTab === t.key;
           return (
             <TouchableOpacity

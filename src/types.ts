@@ -2,9 +2,10 @@ import { Ionicons } from '@expo/vector-icons';
 
 export type IoniconName = keyof typeof Ionicons.glyphMap;
 
-export type TabKey = 'remote' | 'sensors' | 'connect' | 'log' | 'setup';
+export type TabKey = 'live' | 'remote' | 'connect' | 'log' | 'setup';
 
 export type XdkEventCode =
+  | 'MOV' // Bewegung erkannt (Bewegungsalarm)
   | 'B1S' // Button 1 Kurz
   | 'B1L' // Button 1 Lang
   | 'B2S' // Button 2 Kurz
@@ -44,7 +45,10 @@ export interface ShortcutRule {
 export interface SensorTelemetry {
   temperatureC: number | null;
   humidityPct: number | null;
+  pressureHpa: number | null;
   lightLux: number | null;
+  accelDeltaMg: number | null;
+  noiseMv: number | null;
   batteryPct: number | null;
   updatedAt: string | null;
 }
@@ -86,7 +90,12 @@ export interface AppSettings {
   autoReconnect: boolean;
   lastDeviceId: string;
   lastDeviceName: string;
+  shortcutsFeatureEnabled: boolean; // Default false: hides & disables Shortcuts tab
   globalShortcutEnabled: boolean;
+  motionAlarmEnabled: boolean; // Armed on XDK (M:1 / M:0)
+  motionNotifyOnPhone: boolean; // Send iPhone push notification on E:MOV
+  motionSensitivityMg: number; // 80..1500 mg (lower = more sensitive)
+  ntfyTopic: string;
 }
 
 export interface LastEventBanner {

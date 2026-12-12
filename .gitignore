@@ -39,3 +39,9 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Local Wi-Fi secrets and XDK build outputs (never push to GitHub)
+xdk-firmware/source/WifiSecrets.h
+xdk-firmware/debug/
+xdk-firmware/release/
+*.ipa

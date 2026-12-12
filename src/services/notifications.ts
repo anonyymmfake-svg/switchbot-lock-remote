@@ -23,6 +23,22 @@ export async function requestNotificationPermission(): Promise<boolean> {
   }
 }
 
+export async function sendMotionAlarmNotification(detail: string): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: '⚠️ Bosch XDK bewegt!',
+        body: detail || 'Bewegung am XDK 110 erkannt.',
+        sound: true,
+      },
+      trigger: null,
+    });
+  } catch {
+    // ignore notification errors gracefully
+  }
+}
+
 export async function sendLockscreenShortcutNotification(
   ruleLabel: string,
   shortcutName: string,

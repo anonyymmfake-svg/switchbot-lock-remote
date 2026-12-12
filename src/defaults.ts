@@ -1,11 +1,16 @@
 import { AppSettings, SensorThresholds, ShortcutRule } from './types';
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  demoMode: true,
+  demoMode: false,
   autoReconnect: true,
   lastDeviceId: '',
   lastDeviceName: 'XDK_REMOTE',
-  globalShortcutEnabled: true,
+  shortcutsFeatureEnabled: false,
+  globalShortcutEnabled: false,
+  motionAlarmEnabled: true,
+  motionNotifyOnPhone: true,
+  motionSensitivityMg: 220,
+  ntfyTopic: 'julius-xdk-alarm-7391',
 };
 
 export const DEFAULT_THRESHOLDS: SensorThresholds = {

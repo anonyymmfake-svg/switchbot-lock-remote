@@ -68,6 +68,15 @@ export interface XdkEventMeta {
 
 export const XDK_EVENTS: XdkEventMeta[] = [
   {
+    code: 'MOV',
+    title: 'Bewegung erkannt (Alarm)',
+    shortLabel: 'Bewegung',
+    sensorName: 'BMA280 Bewegungsalarm',
+    category: 'motion',
+    defaultIcon: 'notifications',
+    defaultColor: '#EF4444',
+  },
+  {
     code: 'B1S',
     title: 'Button 1 (Kurz)',
     shortLabel: 'Btn 1 Kurz',

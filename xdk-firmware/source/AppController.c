@@ -1,13 +1,17 @@
 /**
- * XDK Shortcut Remote - Firmware for Bosch XDK 110 (XDK-Workbench SDK 3.7.0)
+ * XDK Live & Motion Alarm Firmware for Bosch XDK 110 (XDK-Workbench SDK 3.7.0)
  *
- * Custom GATT Service matching the Bosch Bidirectional Service UUIDs,
- * PLUS a proper BLE 0x2902 Client Characteristic Configuration Descriptor (CCCD)
- * on the TX Notify characteristic so iOS CoreBluetooth accepts setNotifyValue(true)!
- *
- *   Service UUID : b9e875c0-1cfa-11e6-b797-0002a5d5c51b
- *   RX Write     : 0c68d100-266f-11e6-b388-0002a5d5c51b  (iPhone -> XDK)
- *   TX Notify    : 1ed9e2c0-266f-11e6-850b-0002a5d5c51b  (XDK -> iPhone, with 0x2902 CCCD!)
+ * Features:
+ * - Custom iOS-compliant BLE GATT Service (with real 0x2902 CCCD on TX Notify)
+ * - Full live sensor telemetry over BLE every 2s:
+ *     T:<tempC>,<humPct>,<lux>
+ *     P:<pressureHpa>,<accelDeltaMg>,<noiseMv>
+ * - Live configurable Motion Alarm via BLE:
+ *     M:1 / M:0   Arm / Disarm motion alarm
+ *     S:<mg>      Set sensitivity threshold (60..1800 mg, default 220 mg)
+ *     E:MOV       Motion alert event sent to iPhone
+ * - Optional direct Wi-Fi Push via ntfy.sh (configure WifiSecrets.h & set WIFI_ENABLED 1)
+ * - Existing buttons (E:B1S/B1L/B2S/B2L), shake/tap/clap, and LED control (L:OK/R1/O1/Y1/OFF)
  */
 
 #include "XdkAppInfo.h"
@@ -15,6 +19,7 @@
 #define BCDS_MODULE_ID XDK_APP_MODULE_ID_APP_CONTROLLER
 
 #include "AppController.h"
+#include "WifiSecrets.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +38,12 @@
 #include "XDK_Sensor.h"
 #include "XDK_NoiseSensor.h"
 
+#if WIFI_ENABLED
+#include "XDK_WLAN.h"
+#include "XDK_ServalPAL.h"
+#include "XDK_HTTPRestClient.h"
+#endif
+
 #include "BCDS_BlePeripheral.h"
 #include "BleTypes.h"
 #include "BleConfig.h"
@@ -41,8 +52,10 @@
 
 extern BleStatus BleGap_Add128bitsServiceUUID(uint8_t *serviceUuid);
 
-#define TX_QUEUE_LEN          16U
-#define TX_MSG_MAX_LEN        21U
+#define TX_QUEUE_LEN            16U
+#define TX_MSG_MAX_LEN          21U
+#define LIVE_TELEMETRY_MS       2000U
+#define MOTION_ALARM_COOLDOWN   5000U
 
 typedef struct {
     char text[TX_MSG_MAX_LEN];
@@ -54,14 +67,84 @@ static QueueHandle_t BleTxQueue = NULL;
 
 static TickType_t Button1PressedAt = 0;
 static TickType_t Button2PressedAt = 0;
-static TickType_t LastMotionEventAt = 0;
+static TickType_t LastMotionAlarmAt = 0;
 static TickType_t LastClapEventAt = 0;
 
 static volatile bool SendTelemetryNow = false;
 static volatile bool BlinkOkPending = false;
+static volatile bool MotionAlarmArmed = true;
+static volatile int32_t MotionThresholdMg = 220;
+
+#if WIFI_ENABLED
+static bool WifiReady = false;
+static char NtfyBodyBuf[96] = { 0 };
+
+static WLAN_Setup_T WLANSetupInfo = {
+    .IsEnterprise = false,
+    .IsHostPgmEnabled = false,
+    .SSID = WIFI_SSID,
+    .Username = WIFI_SSID,
+    .Password = WIFI_PSK,
+    .IsStatic = false,
+    .IpAddr = 0UL,
+    .GwAddr = 0UL,
+    .DnsAddr = 0UL,
+    .Mask = 0UL,
+};
+
+static HTTPRestClient_Setup_T HttpSetupInfo = {
+    .IsSecure = false,
+};
+
+static HTTPRestClient_Config_T HttpConfigInfo = {
+    .IsSecure = false,
+    .DestinationServerUrl = NTFY_HOST,
+    .DestinationServerPort = NTFY_PORT,
+    .RequestMaxDownloadSize = 256U,
+};
+
+static void SendWifiMotionPush(float tempC, int lux, int32_t deltaMg)
+{
+    if (!WifiReady)
+    {
+        return;
+    }
+
+    int n = snprintf(
+        NtfyBodyBuf,
+        sizeof(NtfyBodyBuf),
+        "Bosch XDK bewegt! (%ld mg) | %.1f C | %d lx",
+        (long)deltaMg,
+        tempC,
+        lux
+    );
+    if (n <= 0)
+    {
+        return;
+    }
+
+    HTTPRestClient_Post_T postInfo = {
+        .Payload = NtfyBodyBuf,
+        .PayloadLength = (uint32_t)n,
+        .Url = NTFY_TOPIC,
+        .RequestCustomHeader0 = "Title: Bosch XDK Bewegungsalarm",
+        .RequestCustomHeader1 = "Priority: high",
+    };
+
+    Retcode_T rc = HTTPRestClient_Post(&HttpConfigInfo, &postInfo, 5000U);
+    if (rc == RETCODE_OK)
+    {
+        printf("WIFI PUSH OK -> http://%s%s\r\n", NTFY_HOST, NTFY_TOPIC);
+    }
+    else
+    {
+        printf("WIFI PUSH FAIL: 0x%08X\r\n", (unsigned int)rc);
+    }
+}
+#endif
 
 /* --------------------------------------------------------------------------
- * Custom iOS-compliant GATT Service (same UUIDs + real 0x2902 CCCD on TX!)
+ * Custom iOS-compliant GATT Service (with real 0x2902 CCCD on TX!)
  * -------------------------------------------------------------------------- */
 static uint8_t ServiceUuid[16] = {
     0x1B, 0xC5, 0xD5, 0xA5, 0x02, 0x00, 0x97, 0xB7,
@@ -89,7 +172,6 @@ static AttAttribute TxCharAttr;
 static AttUuid TxCharUuidType;
 static uint8_t TxCharValue[20] = { 0 };
 
-/* 0x2902 Client Characteristic Configuration Descriptor (CCCD) for iOS Notify! */
 static AttInstantiatedAttribute TxCccdAttr;
 static U8 TxCccdMem[16] = { 0 };
 
@@ -107,7 +189,26 @@ static void HandleIncomingBleCommand(const uint8_t *rxBuffer, uint8_t rxDataLeng
 
     printf("BLE RX: %s\r\n", cmd);
 
-    if (strncmp(cmd, "L:OK", 4) == 0)
+    if (strncmp(cmd, "M:1", 3) == 0)
+    {
+        MotionAlarmArmed = true;
+        printf("Motion Alarm ARMED\r\n");
+    }
+    else if (strncmp(cmd, "M:0", 3) == 0)
+    {
+        MotionAlarmArmed = false;
+        printf("Motion Alarm DISARMED\r\n");
+    }
+    else if (strncmp(cmd, "S:", 2) == 0)
+    {
+        int val = atoi(cmd + 2);
+        if (val >= 60 && val <= 1800)
+        {
+            MotionThresholdMg = val;
+            printf("Motion Threshold set to %ld mg\r\n", (long)MotionThresholdMg);
+        }
+    }
+    else if (strncmp(cmd, "L:OK", 4) == 0)
     {
         BlinkOkPending = true;
     }
@@ -247,13 +348,8 @@ static void EnqueueBlePacket(const char *msg)
 
 static void SendBlePacketNow(const char *msg)
 {
-    if (msg == NULL)
+    if (msg == NULL || !BLE_IsConnected())
     {
-        return;
-    }
-    if (!BLE_IsConnected())
-    {
-        printf("BLE TX skipped (not connected): %s\r\n", msg);
         return;
     }
 
@@ -288,21 +384,12 @@ static void Button1Callback(ButtonEvent_T buttonEvent)
     {
         Button1PressedAt = xTaskGetTickCount();
         (void)LED_On(LED_INBUILT_ORANGE);
-        printf("BTN1 PRESSED\r\n");
     }
     else if (buttonEvent == BUTTON_EVENT_RELEASED)
     {
         (void)LED_Off(LED_INBUILT_ORANGE);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button1PressedAt) * portTICK_PERIOD_MS);
-        printf("BTN1 RELEASED (%lu ms)\r\n", (unsigned long)heldMs);
-        if (heldMs >= BUTTON_LONG_PRESS_MS)
-        {
-            EnqueueBlePacket("E:B1L");
-        }
-        else
-        {
-            EnqueueBlePacket("E:B1S");
-        }
+        EnqueueBlePacket(heldMs >= BUTTON_LONG_PRESS_MS ? "E:B1L" : "E:B1S");
     }
 }
 
@@ -312,21 +399,12 @@ static void Button2Callback(ButtonEvent_T buttonEvent)
     {
         Button2PressedAt = xTaskGetTickCount();
         (void)LED_On(LED_INBUILT_YELLOW);
-        printf("BTN2 PRESSED\r\n");
     }
     else if (buttonEvent == BUTTON_EVENT_RELEASED)
     {
         (void)LED_Off(LED_INBUILT_YELLOW);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button2PressedAt) * portTICK_PERIOD_MS);
-        printf("BTN2 RELEASED (%lu ms)\r\n", (unsigned long)heldMs);
-        if (heldMs >= BUTTON_LONG_PRESS_MS)
-        {
-            EnqueueBlePacket("E:B2L");
-        }
-        else
-        {
-            EnqueueBlePacket("E:B2S");
-        }
+        EnqueueBlePacket(heldMs >= BUTTON_LONG_PRESS_MS ? "E:B2L" : "E:B2S");
     }
 }
 
@@ -339,7 +417,7 @@ static BLE_Setup_T BleSetupInfo = {
     .CharacteristicValue = {
         .ModelNumber = (uint8_t *)"XDK110",
         .Manufacturer = (uint8_t *)"Bosch",
-        .SoftwareRevision = (uint8_t *)"2.1.0",
+        .SoftwareRevision = (uint8_t *)"2.2.0",
     },
     .DataRxCB = NULL,
     .CustomServiceRegistryCB = XdkRemoteServiceRegister,
@@ -361,7 +439,7 @@ static Sensor_Setup_T SensorSetup = {
         .Gyro = false,
         .Humidity = true,
         .Temp = true,
-        .Pressure = false,
+        .Pressure = true,
         .Light = true,
         .Noise = false,
     },
@@ -386,11 +464,14 @@ static void AppControllerFire(void *pvParameters)
 {
     BCDS_UNUSED(pvParameters);
 
-    int32_t prevMag = 1000;
-    uint32_t elapsedTelemetryMs = TELEMETRY_INTERVAL_MS;
+    int32_t prevAx = 0, prevAy = 0, prevAz = 1000;
+    bool firstAccel = true;
+    int32_t peakDeltaMg = 0;
+    int peakNoiseMv = 0;
+    uint32_t elapsedTelemetryMs = LIVE_TELEMETRY_MS;
     BleTxMsg_T txMsg;
 
-    printf("XDK Shortcut Remote Task started\r\n");
+    printf("XDK Live & Motion Alarm Task started\r\n");
 
     for (;;)
     {
@@ -413,32 +494,68 @@ static void AppControllerFire(void *pvParameters)
         Sensor_Value_T sensorValue;
         memset(&sensorValue, 0, sizeof(sensorValue));
 
+        float rmsVolt = 0.0f;
+        if (NoiseSensor_ReadRmsValue(&rmsVolt, 10U) == RETCODE_OK)
+        {
+            int mv = (int)(rmsVolt * 1000.0f);
+            if (mv > peakNoiseMv)
+            {
+                peakNoiseMv = mv;
+            }
+            uint32_t sinceClap = (uint32_t)((now - LastClapEventAt) * portTICK_PERIOD_MS);
+            if (rmsVolt >= CLAP_RMS_VOLT_THRESHOLD && sinceClap >= EVENT_COOLDOWN_CLAP_MS)
+            {
+                LastClapEventAt = now;
+                SendBlePacketNow("E:CLP");
+            }
+        }
+
         if (Sensor_GetData(&sensorValue) == RETCODE_OK)
         {
-            double ax = (double)sensorValue.Accel.X;
-            double ay = (double)sensorValue.Accel.Y;
-            double az = (double)sensorValue.Accel.Z;
-            int32_t mag = (int32_t)sqrt(ax * ax + ay * ay + az * az);
-            int32_t delta = abs(mag - prevMag);
-            prevMag = mag;
+            int32_t ax = (int32_t)sensorValue.Accel.X;
+            int32_t ay = (int32_t)sensorValue.Accel.Y;
+            int32_t az = (int32_t)sensorValue.Accel.Z;
 
-            uint32_t sinceMotion = (uint32_t)((now - LastMotionEventAt) * portTICK_PERIOD_MS);
-            if (sinceMotion >= EVENT_COOLDOWN_MOTION_MS)
+            int32_t delta = 0;
+            if (!firstAccel)
             {
-                if (delta >= SHAKE_DELTA_MG_THRESHOLD)
-                {
-                    LastMotionEventAt = now;
-                    SendBlePacketNow("E:SHK");
-                }
-                else if (delta >= TAP_DELTA_MG_THRESHOLD)
-                {
-                    LastMotionEventAt = now;
-                    SendBlePacketNow("E:TAP");
-                }
+                int32_t dx = ax - prevAx;
+                int32_t dy = ay - prevAy;
+                int32_t dz = az - prevAz;
+                delta = (int32_t)sqrt((double)(dx * dx + dy * dy + dz * dz));
+            }
+            firstAccel = false;
+            prevAx = ax;
+            prevAy = ay;
+            prevAz = az;
+
+            if (delta > peakDeltaMg)
+            {
+                peakDeltaMg = delta;
             }
 
+            /* Motion Alarm check (detects lifting, tilting, moving, knocking) */
+            uint32_t sinceAlarm = (uint32_t)((now - LastMotionAlarmAt) * portTICK_PERIOD_MS);
+            if (MotionAlarmArmed && delta >= MotionThresholdMg && sinceAlarm >= MOTION_ALARM_COOLDOWN)
+            {
+                LastMotionAlarmAt = now;
+                printf("MOTION ALARM TRIGGERED! delta=%ld mg (thresh=%ld)\r\n", (long)delta, (long)MotionThresholdMg);
+                (void)LED_On(LED_INBUILT_RED);
+                SendBlePacketNow("E:MOV");
+#if WIFI_ENABLED
+                SendWifiMotionPush(
+                    ((float)sensorValue.Temp) / 1000.0f,
+                    (int)(sensorValue.Light / 1000UL),
+                    delta
+                );
+#endif
+                vTaskDelay(pdMS_TO_TICKS(180));
+                (void)LED_Off(LED_INBUILT_RED);
+            }
+
+            /* Periodic full live telemetry over BLE */
             elapsedTelemetryMs += MOTION_POLL_INTERVAL_MS;
-            if (SendTelemetryNow || elapsedTelemetryMs >= TELEMETRY_INTERVAL_MS)
+            if (SendTelemetryNow || elapsedTelemetryMs >= LIVE_TELEMETRY_MS)
             {
                 SendTelemetryNow = false;
                 elapsedTelemetryMs = 0;
@@ -446,21 +563,19 @@ static void AppControllerFire(void *pvParameters)
                 float tempC = ((float)sensorValue.Temp) / 1000.0f;
                 int humPct = (int)sensorValue.RH;
                 int lux = (int)(sensorValue.Light / 1000UL);
+                int hPa = (int)(sensorValue.Pressure / 100UL);
 
-                char payload[24];
-                snprintf(payload, sizeof(payload), "T:%.1f,%d,%d", tempC, humPct, lux);
-                SendBlePacketNow(payload);
-            }
-        }
+                char payloadT[24];
+                char payloadP[24];
+                snprintf(payloadT, sizeof(payloadT), "T:%.1f,%d,%d", tempC, humPct, lux);
+                snprintf(payloadP, sizeof(payloadP), "P:%d,%ld,%d", hPa, (long)peakDeltaMg, peakNoiseMv);
 
-        float rmsVolt = 0.0f;
-        if (NoiseSensor_ReadRmsValue(&rmsVolt, 10U) == RETCODE_OK)
-        {
-            uint32_t sinceClap = (uint32_t)((now - LastClapEventAt) * portTICK_PERIOD_MS);
-            if (rmsVolt >= CLAP_RMS_VOLT_THRESHOLD && sinceClap >= EVENT_COOLDOWN_CLAP_MS)
-            {
-                LastClapEventAt = now;
-                SendBlePacketNow("E:CLP");
+                SendBlePacketNow(payloadT);
+                vTaskDelay(pdMS_TO_TICKS(40));
+                SendBlePacketNow(payloadP);
+
+                peakDeltaMg = 0;
+                peakNoiseMv = 0;
             }
         }
 
@@ -474,22 +589,28 @@ static void AppControllerEnable(void *param1, uint32_t param2)
     BCDS_UNUSED(param2);
 
     Retcode_T rc = LED_Enable();
+    if (rc == RETCODE_OK) { rc = Button_Enable(); }
+    if (rc == RETCODE_OK) { rc = Sensor_Enable(); }
+    if (rc == RETCODE_OK) { rc = NoiseSensor_Enable(); }
+    if (rc == RETCODE_OK) { rc = BLE_Enable(); }
+
+#if WIFI_ENABLED
     if (rc == RETCODE_OK)
     {
-        rc = Button_Enable();
+        Retcode_T wrc = WLAN_Enable();
+        if (wrc == RETCODE_OK) { wrc = ServalPAL_Enable(); }
+        if (wrc == RETCODE_OK) { wrc = HTTPRestClient_Enable(); }
+        if (wrc == RETCODE_OK)
+        {
+            WifiReady = true;
+            printf("WLAN + ntfy.sh Push READY!\r\n");
+        }
+        else
+        {
+            printf("WLAN Enable failed (BLE continues): 0x%08X\r\n", (unsigned int)wrc);
+        }
     }
-    if (rc == RETCODE_OK)
-    {
-        rc = Sensor_Enable();
-    }
-    if (rc == RETCODE_OK)
-    {
-        rc = NoiseSensor_Enable();
-    }
-    if (rc == RETCODE_OK)
-    {
-        rc = BLE_Enable();
-    }
+#endif
 
     if (rc == RETCODE_OK)
     {
@@ -500,7 +621,7 @@ static void AppControllerEnable(void *param1, uint32_t param2)
         vTaskDelay(pdMS_TO_TICKS(150));
         (void)LED_Off(LED_INBUILT_YELLOW);
 
-        if (xTaskCreate(AppControllerFire, "XDKRemoteTask", 1024, NULL, 2, &AppTaskHandle) != pdPASS)
+        if (xTaskCreate(AppControllerFire, "XDKLiveTask", 1536, NULL, 2, &AppTaskHandle) != pdPASS)
         {
             rc = RETCODE(RETCODE_SEVERITY_ERROR, RETCODE_OUT_OF_RESOURCES);
         }
@@ -523,26 +644,24 @@ static void AppControllerSetup(void *param1, uint32_t param2)
     SensorSetup.CmdProcessorHandle = AppCmdProcessor;
 
     Retcode_T rc = (BleTxQueue != NULL) ? RETCODE_OK : RETCODE(RETCODE_SEVERITY_ERROR, RETCODE_OUT_OF_RESOURCES);
+    if (rc == RETCODE_OK) { rc = LED_Setup(); }
+    if (rc == RETCODE_OK) { rc = Button_Setup(&ButtonSetup); }
+    if (rc == RETCODE_OK) { rc = Sensor_Setup(&SensorSetup); }
+    if (rc == RETCODE_OK) { rc = NoiseSensor_Setup(22050U); }
+    if (rc == RETCODE_OK) { rc = BLE_Setup(&BleSetupInfo); }
+
+#if WIFI_ENABLED
     if (rc == RETCODE_OK)
     {
-        rc = LED_Setup();
+        Retcode_T wrc = WLAN_Setup(&WLANSetupInfo);
+        if (wrc == RETCODE_OK) { wrc = ServalPAL_Setup(AppCmdProcessor); }
+        if (wrc == RETCODE_OK) { wrc = HTTPRestClient_Setup(&HttpSetupInfo); }
+        if (wrc != RETCODE_OK)
+        {
+            printf("WLAN Setup failed (BLE continues): 0x%08X\r\n", (unsigned int)wrc);
+        }
     }
-    if (rc == RETCODE_OK)
-    {
-        rc = Button_Setup(&ButtonSetup);
-    }
-    if (rc == RETCODE_OK)
-    {
-        rc = Sensor_Setup(&SensorSetup);
-    }
-    if (rc == RETCODE_OK)
-    {
-        rc = NoiseSensor_Setup(22050U);
-    }
-    if (rc == RETCODE_OK)
-    {
-        rc = BLE_Setup(&BleSetupInfo);
-    }
+#endif
 
     if (rc == RETCODE_OK)
     {

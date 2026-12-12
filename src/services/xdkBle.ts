@@ -149,6 +149,84 @@ class XdkBleClient {
     return this.manager;
   }
 
+  public async waitForPoweredOn(timeoutMs = 6000): Promise<void> {
+    const mgr = this.ensureManager();
+    const current = await mgr.state();
+    if (current === 'PoweredOn') return;
+
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        sub.remove();
+        reject(new Error('Bluetooth ist nicht bereit (PoweredOn Timeout).'));
+      }, timeoutMs);
+
+      const sub = mgr.onStateChange((state) => {
+        if (state === 'PoweredOn' && !done) {
+          done = true;
+          clearTimeout(timer);
+          sub.remove();
+          resolve();
+        } else if (state === 'PoweredOff' && !done) {
+          done = true;
+          clearTimeout(timer);
+          sub.remove();
+          reject(new Error('Bluetooth ist am iPhone ausgeschaltet.'));
+        }
+      }, true);
+    });
+  }
+
+  public async findXdkDevice(
+    preferredId?: string,
+    preferredName?: string,
+    timeoutMs = 8000
+  ): Promise<{ id: string; name: string } | null> {
+    await this.waitForPoweredOn(5000);
+    const mgr = this.ensureManager();
+    mgr.stopDeviceScan();
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (found: { id: string; name: string } | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          mgr.stopDeviceScan();
+        } catch {
+          // ignore
+        }
+        resolve(found);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+
+      mgr.startDeviceScan(null, { allowDuplicates: false }, (error, device) => {
+        if (error) {
+          finish(null);
+          return;
+        }
+        if (!device) return;
+        const name = device.name || device.localName || '';
+        const uuids = (device.serviceUUIDs || []).map((u) => u.toLowerCase());
+        const isPreferredId = Boolean(preferredId && device.id === preferredId);
+        const isPreferredName = Boolean(
+          preferredName && name.toUpperCase() === preferredName.toUpperCase()
+        );
+        const isXdk =
+          name.toUpperCase().includes('XDK') ||
+          uuids.includes(XDK_BLE_SERVICE_UUID.toLowerCase());
+
+        if (isPreferredId || isPreferredName || isXdk) {
+          finish({ id: device.id, name: name || preferredName || 'XDK_REMOTE' });
+        }
+      });
+    });
+  }
+
   public startScan(
     onDevice: (dev: BleDiscoveredDevice) => void,
     onError: (message: string) => void
@@ -197,6 +275,7 @@ class XdkBleClient {
     onDebug?: (msg: string, isError?: boolean) => void
   ): Promise<{ id: string; name: string }> {
     const mgr = this.ensureManager();
+    await this.waitForPoweredOn(5000);
     this.stopScan();
     await this.disconnect();
 

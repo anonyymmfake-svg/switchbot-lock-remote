@@ -121,6 +121,8 @@ function MainApp() {
   const cooldownMapRef = useRef<Record<string, number>>({});
   const lastMotionNotifAtRef = useRef<number>(0);
   const lastXdkAlarmSyncAtRef = useRef<number>(0);
+  const manualDisconnectRef = useRef<boolean>(false);
+  const autoReconnectingRef = useRef<boolean>(false);
   const appStateRef = useRef(AppState.currentState);
 
   const visibleTabs = useMemo(
@@ -455,15 +457,18 @@ function MainApp() {
   );
 
   const connectToDevice = useCallback(
-    async (deviceId: string, fallbackName: string) => {
+    async (deviceId: string, fallbackName: string, isAuto = false): Promise<boolean> => {
+      manualDisconnectRef.current = false;
       setBleError(null);
       setConnectionState('connecting');
+      connectionStateRef.current = 'connecting';
       try {
         const res = await xdkBle.connect(
           deviceId,
           handlePacket,
           () => {
             setConnectionState('disconnected');
+            connectionStateRef.current = 'disconnected';
             appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
           },
           (debugMsg, isErr) => {
@@ -501,15 +506,77 @@ function MainApp() {
         } catch {
           // ignore
         }
+        return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Verbindung fehlgeschlagen';
-        setBleError(msg);
+        if (!isAuto) {
+          setBleError(msg);
+          appendLog('error', 'BLE-Verbindung fehlgeschlagen', msg, false);
+        }
         setConnectionState('disconnected');
-        appendLog('error', 'BLE-Verbindung fehlgeschlagen', msg, false);
+        connectionStateRef.current = 'disconnected';
+        return false;
       }
     },
     [appendLog, handlePacket, syncAlarmConfigToXdk]
   );
+
+  const tryAutoReconnect = useCallback(async () => {
+    const s = settingsRef.current;
+    if (
+      s.demoMode ||
+      !s.autoReconnect ||
+      manualDisconnectRef.current ||
+      autoReconnectingRef.current ||
+      connectionStateRef.current === 'connected' ||
+      connectionStateRef.current === 'connecting'
+    ) {
+      return;
+    }
+
+    autoReconnectingRef.current = true;
+    try {
+      await xdkBle.waitForPoweredOn(6000);
+
+      // 1. Direct reconnect to last known device ID
+      if (s.lastDeviceId) {
+        const directOk = await connectToDevice(
+          s.lastDeviceId,
+          s.lastDeviceName || 'XDK_REMOTE',
+          true
+        );
+        if (directOk) return;
+      }
+
+      // 2. Fallback: quick BLE scan to rediscover XDK_REMOTE automatically
+      if (
+        manualDisconnectRef.current ||
+        (connectionStateRef.current as BleConnectionState) === 'connected'
+      ) {
+        return;
+      }
+      setConnectionState('scanning');
+      connectionStateRef.current = 'scanning';
+      const found = await xdkBle.findXdkDevice(
+        s.lastDeviceId || undefined,
+        s.lastDeviceName || 'XDK_REMOTE',
+        8000
+      );
+      if (found && !manualDisconnectRef.current) {
+        await connectToDevice(found.id, found.name, true);
+      } else if (connectionStateRef.current === 'scanning') {
+        setConnectionState('disconnected');
+        connectionStateRef.current = 'disconnected';
+      }
+    } catch {
+      if ((connectionStateRef.current as BleConnectionState) !== 'connected') {
+        setConnectionState('disconnected');
+        connectionStateRef.current = 'disconnected';
+      }
+    } finally {
+      autoReconnectingRef.current = false;
+    }
+  }, [connectToDevice]);
 
   useEffect(() => {
     let mounted = true;
@@ -526,15 +593,8 @@ function MainApp() {
       thresholdsRef.current = data.thresholds;
       setHydrated(true);
 
-      if (
-        !data.settings.demoMode &&
-        data.settings.autoReconnect &&
-        data.settings.lastDeviceId
-      ) {
-        void connectToDevice(
-          data.settings.lastDeviceId,
-          data.settings.lastDeviceName || 'XDK_REMOTE'
-        );
+      if (!data.settings.demoMode && data.settings.autoReconnect) {
+        void tryAutoReconnect();
       }
     })();
 
@@ -543,7 +603,17 @@ function MainApp() {
       xdkBle.stopScan();
       void xdkBle.disconnect();
     };
-  }, [connectToDevice]);
+  }, [tryAutoReconnect]);
+
+  // Also auto-reconnect whenever the user brings the app back to the foreground
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && hydrated) {
+        void tryAutoReconnect();
+      }
+    });
+    return () => sub.remove();
+  }, [hydrated, tryAutoReconnect]);
 
   const handleStartScan = useCallback(() => {
     setBleError(null);
@@ -573,8 +643,10 @@ function MainApp() {
   }, []);
 
   const handleDisconnect = useCallback(async () => {
+    manualDisconnectRef.current = true;
     await xdkBle.disconnect();
     setConnectionState('disconnected');
+    connectionStateRef.current = 'disconnected';
   }, []);
 
   const handleSendXdkCommand = useCallback(

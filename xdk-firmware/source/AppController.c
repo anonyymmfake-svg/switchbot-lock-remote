@@ -1,10 +1,13 @@
 /**
- * XDK Shortcut Remote - Firmware for Bosch XDK 110 (XDK-Workbench SDK 3.6 / 3.7)
+ * XDK Shortcut Remote - Firmware for Bosch XDK 110 (XDK-Workbench SDK 3.7.0)
  *
- * Uses the built-in Bosch XDK Bidirectional BLE Service:
+ * Custom GATT Service matching the Bosch Bidirectional Service UUIDs,
+ * PLUS a proper BLE 0x2902 Client Characteristic Configuration Descriptor (CCCD)
+ * on the TX Notify characteristic so iOS CoreBluetooth accepts setNotifyValue(true)!
+ *
  *   Service UUID : b9e875c0-1cfa-11e6-b797-0002a5d5c51b
- *   TX Notify    : 1ed9e2c0-266f-11e6-850b-0002a5d5c51b  (XDK -> iPhone)
  *   RX Write     : 0c68d100-266f-11e6-b388-0002a5d5c51b  (iPhone -> XDK)
+ *   TX Notify    : 1ed9e2c0-266f-11e6-850b-0002a5d5c51b  (XDK -> iPhone, with 0x2902 CCCD!)
  */
 
 #include "XdkAppInfo.h"
@@ -30,7 +33,14 @@
 #include "XDK_Sensor.h"
 #include "XDK_NoiseSensor.h"
 
-#define BLE_SEND_TIMEOUT_MS   1000U
+#include "BCDS_BlePeripheral.h"
+#include "BleTypes.h"
+#include "BleConfig.h"
+#include "BleGap.h"
+#include "attserver.h"
+
+extern BleStatus BleGap_Add128bitsServiceUUID(uint8_t *serviceUuid);
+
 #define TX_QUEUE_LEN          16U
 #define TX_MSG_MAX_LEN        21U
 
@@ -49,6 +59,179 @@ static TickType_t LastClapEventAt = 0;
 
 static volatile bool SendTelemetryNow = false;
 static volatile bool BlinkOkPending = false;
+
+/* --------------------------------------------------------------------------
+ * Custom iOS-compliant GATT Service (same UUIDs + real 0x2902 CCCD on TX!)
+ * -------------------------------------------------------------------------- */
+static uint8_t ServiceUuid[16] = {
+    0x1B, 0xC5, 0xD5, 0xA5, 0x02, 0x00, 0x97, 0xB7,
+    0xE6, 0x11, 0xFA, 0x1C, 0xC0, 0x75, 0xE8, 0xB9
+};
+
+static uint8_t RxCharUuid[16] = {
+    0x1B, 0xC5, 0xD5, 0xA5, 0x02, 0x00, 0x88, 0xB3,
+    0xE6, 0x11, 0x6F, 0x26, 0x00, 0xD1, 0x68, 0x0C
+};
+
+static uint8_t TxCharUuid[16] = {
+    0x1B, 0xC5, 0xD5, 0xA5, 0x02, 0x00, 0x0B, 0x85,
+    0xE6, 0x11, 0x6F, 0x26, 0xC0, 0xE2, 0xD9, 0x1E
+};
+
+static AttServiceAttribute RemoteServiceAttr;
+static Att128BitCharacteristicAttribute RxChar;
+static AttAttribute RxCharAttr;
+static AttUuid RxCharUuidType;
+static uint8_t RxCharValue[20] = { 0 };
+
+static Att128BitCharacteristicAttribute TxChar;
+static AttAttribute TxCharAttr;
+static AttUuid TxCharUuidType;
+static uint8_t TxCharValue[20] = { 0 };
+
+/* 0x2902 Client Characteristic Configuration Descriptor (CCCD) for iOS Notify! */
+static AttInstantiatedAttribute TxCccdAttr;
+static U8 TxCccdMem[16] = { 0 };
+
+static void HandleIncomingBleCommand(const uint8_t *rxBuffer, uint8_t rxDataLength)
+{
+    if (rxBuffer == NULL || rxDataLength == 0)
+    {
+        return;
+    }
+
+    char cmd[24];
+    uint8_t copyLen = rxDataLength < (sizeof(cmd) - 1) ? rxDataLength : (sizeof(cmd) - 1);
+    memcpy(cmd, rxBuffer, copyLen);
+    cmd[copyLen] = '\0';
+
+    printf("BLE RX: %s\r\n", cmd);
+
+    if (strncmp(cmd, "L:OK", 4) == 0)
+    {
+        BlinkOkPending = true;
+    }
+    else if (strncmp(cmd, "L:R1", 4) == 0)
+    {
+        (void)LED_On(LED_INBUILT_RED);
+    }
+    else if (strncmp(cmd, "L:O1", 4) == 0)
+    {
+        (void)LED_On(LED_INBUILT_ORANGE);
+    }
+    else if (strncmp(cmd, "L:Y1", 4) == 0)
+    {
+        (void)LED_On(LED_INBUILT_YELLOW);
+    }
+    else if (strncmp(cmd, "L:OFF", 5) == 0)
+    {
+        (void)LED_Off(LED_INBUILT_RED);
+        (void)LED_Off(LED_INBUILT_ORANGE);
+        (void)LED_Off(LED_INBUILT_YELLOW);
+    }
+    else if (strncmp(cmd, "PING", 4) == 0)
+    {
+        SendTelemetryNow = true;
+    }
+}
+
+static void XdkRemoteServiceCallback(AttServerCallbackParms *parms)
+{
+    if (parms == NULL)
+    {
+        return;
+    }
+
+    if (parms->event == ATTEVT_SERVER_WRITE_COMPLETE && parms->status == ATTSTATUS_SUCCESS)
+    {
+        if (parms->parms.writeComplete.attribute == &RxCharAttr)
+        {
+            HandleIncomingBleCommand(
+                parms->parms.writeComplete.value,
+                (uint8_t)parms->parms.writeComplete.length
+            );
+        }
+        else if (parms->parms.writeComplete.attribute == (AttAttribute *)&TxCccdAttr)
+        {
+            printf("BLE CCCD updated (iOS Notify subscribed!)\r\n");
+        }
+    }
+}
+
+static Retcode_T XdkRemoteServiceRegister(void)
+{
+    AttStatus status;
+
+    ATT_SERVER_SecureDatabaseAccess();
+
+    (void)BleGap_Add128bitsServiceUUID(ServiceUuid);
+
+    status = ATT_SERVER_RegisterServiceAttribute(
+        ATTPDU_SIZEOF_128_BIT_UUID,
+        ServiceUuid,
+        XdkRemoteServiceCallback,
+        &RemoteServiceAttr
+    );
+
+    if (status == ATTSTATUS_SUCCESS)
+    {
+        RxCharUuidType.size = ATT_UUID_SIZE_128;
+        RxCharUuidType.value.uuid128 = RxCharUuid;
+        status = ATT_SERVER_AddCharacteristic(
+            ATTPROPERTY_WRITE | ATTPROPERTY_WRITEWITHOUTRESPONSE,
+            (Att16BitCharacteristicAttribute *)&RxChar,
+            &RxCharUuidType,
+            ATT_PERMISSIONS_ALLACCESS,
+            sizeof(RxCharValue),
+            RxCharValue,
+            0,
+            0,
+            &RemoteServiceAttr,
+            &RxCharAttr
+        );
+    }
+
+    if (status == ATTSTATUS_SUCCESS)
+    {
+        TxCharUuidType.size = ATT_UUID_SIZE_128;
+        TxCharUuidType.value.uuid128 = TxCharUuid;
+        status = ATT_SERVER_AddCharacteristic(
+            ATTPROPERTY_READ | ATTPROPERTY_NOTIFY,
+            (Att16BitCharacteristicAttribute *)&TxChar,
+            &TxCharUuidType,
+            ATT_PERMISSIONS_ALLACCESS,
+            sizeof(TxCharValue),
+            TxCharValue,
+            0,
+            0,
+            &RemoteServiceAttr,
+            &TxCharAttr
+        );
+    }
+
+    if (status == ATTSTATUS_SUCCESS)
+    {
+        status = ATT_SERVER_AddCharacteristicClientConfig(
+            (Att16BitCharacteristicAttribute *)&TxChar,
+            AttServerClientConfigDefaultValue,
+            TxCccdMem,
+            0,
+            0,
+            &TxCccdAttr
+        );
+    }
+
+    ATT_SERVER_ReleaseDatabaseAccess();
+
+    if (status != ATTSTATUS_SUCCESS)
+    {
+        printf("XdkRemoteServiceRegister failed: %d\r\n", (int)status);
+        return RETCODE(RETCODE_SEVERITY_ERROR, RETCODE_FAILURE);
+    }
+
+    printf("XdkRemoteServiceRegister OK (with 0x2902 CCCD)\r\n");
+    return RETCODE_OK;
+}
 
 static void EnqueueBlePacket(const char *msg)
 {
@@ -80,58 +263,22 @@ static void SendBlePacketNow(const char *msg)
         return;
     }
 
-    Retcode_T rc = BLE_SendData((uint8_t *)msg, (uint8_t)len, NULL, BLE_SEND_TIMEOUT_MS);
-    if (rc == RETCODE_OK)
+    uint16_t connHandle = BlePeripheral_GetConnectionHandle();
+    ATT_SERVER_SecureDatabaseAccess();
+    AttStatus st = ATT_SERVER_WriteAttributeValue(&TxCharAttr, (const U8 *)msg, (U16)len);
+    if (st == ATTSTATUS_SUCCESS)
+    {
+        st = ATT_SERVER_SendNotification(&TxCharAttr, connHandle);
+    }
+    ATT_SERVER_ReleaseDatabaseAccess();
+
+    if (st == BLESTATUS_SUCCESS || st == BLESTATUS_PENDING)
     {
         printf("BLE TX OK: %s\r\n", msg);
     }
     else
     {
-        printf("BLE TX FAIL '%s': 0x%08X\r\n", msg, (unsigned int)rc);
-    }
-}
-
-static void HandleIncomingBleCommand(uint8_t *rxBuffer, uint8_t rxDataLength, void *param)
-{
-    BCDS_UNUSED(param);
-    if (rxBuffer == NULL || rxDataLength == 0)
-    {
-        return;
-    }
-
-    char cmd[24];
-    uint8_t copyLen = rxDataLength < (sizeof(cmd) - 1) ? rxDataLength : (sizeof(cmd) - 1);
-    memcpy(cmd, rxBuffer, copyLen);
-    cmd[copyLen] = '\0';
-
-    printf("BLE RX: %s\r\n", cmd);
-
-    /* Never call vTaskDelay inside BLE RX callback! */
-    if (strncmp(cmd, "L:OK", 4) == 0)
-    {
-        BlinkOkPending = true;
-    }
-    else if (strncmp(cmd, "L:R1", 4) == 0)
-    {
-        (void)LED_On(LED_INBUILT_RED);
-    }
-    else if (strncmp(cmd, "L:O1", 4) == 0)
-    {
-        (void)LED_On(LED_INBUILT_ORANGE);
-    }
-    else if (strncmp(cmd, "L:Y1", 4) == 0)
-    {
-        (void)LED_On(LED_INBUILT_YELLOW);
-    }
-    else if (strncmp(cmd, "L:OFF", 5) == 0)
-    {
-        (void)LED_Off(LED_INBUILT_RED);
-        (void)LED_Off(LED_INBUILT_ORANGE);
-        (void)LED_Off(LED_INBUILT_YELLOW);
-    }
-    else if (strncmp(cmd, "PING", 4) == 0)
-    {
-        SendTelemetryNow = true;
+        printf("BLE TX FAIL '%s': status=%d\r\n", msg, (int)st);
     }
 }
 
@@ -187,15 +334,15 @@ static BLE_Setup_T BleSetupInfo = {
     .DeviceName = XDK_REMOTE_BLE_NAME,
     .IsMacAddrConfigured = false,
     .MacAddr = 0UL,
-    .Service = BLE_BCDS_BIDIRECTIONAL_SERVICE,
+    .Service = BLE_USER_CUSTOM_SERVICE,
     .IsDeviceCharacteristicEnabled = false,
     .CharacteristicValue = {
         .ModelNumber = (uint8_t *)"XDK110",
         .Manufacturer = (uint8_t *)"Bosch",
-        .SoftwareRevision = (uint8_t *)"2.0.1",
+        .SoftwareRevision = (uint8_t *)"2.1.0",
     },
-    .DataRxCB = HandleIncomingBleCommand,
-    .CustomServiceRegistryCB = NULL,
+    .DataRxCB = NULL,
+    .CustomServiceRegistryCB = XdkRemoteServiceRegister,
 };
 
 static Button_Setup_T ButtonSetup = {
@@ -247,7 +394,6 @@ static void AppControllerFire(void *pvParameters)
 
     for (;;)
     {
-        /* 0) Handle deferred LED OK blink safely in task context */
         if (BlinkOkPending)
         {
             BlinkOkPending = false;
@@ -258,7 +404,6 @@ static void AppControllerFire(void *pvParameters)
             (void)LED_Off(LED_INBUILT_ORANGE);
         }
 
-        /* 1) Drain queued button / event packets first */
         while (xQueueReceive(BleTxQueue, &txMsg, 0) == pdTRUE)
         {
             SendBlePacketNow(txMsg.text);
@@ -270,7 +415,6 @@ static void AppControllerFire(void *pvParameters)
 
         if (Sensor_GetData(&sensorValue) == RETCODE_OK)
         {
-            /* 2) Shake / Tap detection from BMA280 (milli-g) */
             double ax = (double)sensorValue.Accel.X;
             double ay = (double)sensorValue.Accel.Y;
             double az = (double)sensorValue.Accel.Z;
@@ -293,7 +437,6 @@ static void AppControllerFire(void *pvParameters)
                 }
             }
 
-            /* 3) Periodic telemetry (Temp C, Humidity %, Light Lux) */
             elapsedTelemetryMs += MOTION_POLL_INTERVAL_MS;
             if (SendTelemetryNow || elapsedTelemetryMs >= TELEMETRY_INTERVAL_MS)
             {
@@ -310,7 +453,6 @@ static void AppControllerFire(void *pvParameters)
             }
         }
 
-        /* 4) Clap / Loud sound detection from AKU340 NoiseSensor */
         float rmsVolt = 0.0f;
         if (NoiseSensor_ReadRmsValue(&rmsVolt, 10U) == RETCODE_OK)
         {

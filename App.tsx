@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -9,6 +10,7 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
+import * as Notifications from 'expo-notifications';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -16,7 +18,15 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_THRESHOLDS,
 } from './src/defaults';
-import { formatShortcutInput, runAppleShortcut } from './src/services/shortcuts';
+import {
+  requestNotificationPermission,
+  sendLockscreenShortcutNotification,
+} from './src/services/notifications';
+import {
+  formatShortcutInput,
+  runAppleShortcut,
+  triggerWebhook,
+} from './src/services/shortcuts';
 import { ParsedXdkPacket, xdkBle } from './src/services/xdkBle';
 import {
   loadAllData,
@@ -105,6 +115,26 @@ function MainApp() {
   connectionStateRef.current = connectionState;
 
   const cooldownMapRef = useRef<Record<string, number>>({});
+  const appStateRef = useRef(AppState.currentState);
+
+  useEffect(() => {
+    void requestNotificationPermission();
+    const stateSub = AppState.addEventListener('change', (nextState) => {
+      appStateRef.current = nextState;
+    });
+    const notifSub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const data = response.notification.request.content.data as
+        | { shortcutName?: string; inputText?: string }
+        | undefined;
+      if (data?.shortcutName) {
+        void runAppleShortcut(data.shortcutName, data.inputText);
+      }
+    });
+    return () => {
+      stateSub.remove();
+      notifSub.remove();
+    };
+  }, []);
 
   const appendLog = useCallback(
     (category: LogCategory, title: string, detail: string, success: boolean) => {
@@ -144,42 +174,104 @@ function MainApp() {
         telemetryRef.current
       );
 
+      const mode = rule.actionMode ?? 'shortcut';
+      const wantsWebhook = mode === 'webhook' || mode === 'both';
+      const wantsShortcut = mode === 'shortcut' || mode === 'both';
+
       setLastEvent({
         eventCode: rule.eventCode,
         label: rule.label,
-        shortcutName: rule.shortcutName,
+        shortcutName:
+          mode === 'webhook'
+            ? rule.webhookUrl || 'HTTP-Webhook'
+            : rule.shortcutName || 'Kurzbefehl',
         color: rule.color,
         triggeredAt: now,
       });
 
-      const res = await runAppleShortcut(rule.shortcutName, formattedInput);
+      let anySuccess = false;
 
-      if (res.ok) {
-        appendLog(
-          'shortcut',
-          `Kurzbefehl: ${rule.shortcutName}`,
-          `${isManualTest ? 'Manueller Test' : `XDK Event ${rule.eventCode}`}${
-            formattedInput ? ` • Input: "${formattedInput}"` : ''
-          }`,
-          true
+      // 1) HTTP Webhook (works 100% in background even with locked iPhone!)
+      if (wantsWebhook && rule.webhookUrl?.trim()) {
+        const whRes = await triggerWebhook(
+          rule.webhookUrl,
+          rule.webhookMethod ?? 'GET',
+          rule.webhookBody,
+          rule.eventCode,
+          telemetryRef.current
         );
-        if (rule.ledAck && connectionStateRef.current === 'connected') {
-          try {
-            await xdkBle.sendCommand('L:OK');
-          } catch {
-            // ignore LED ack failure
+        if (whRes.ok) {
+          anySuccess = true;
+          appendLog(
+            'webhook',
+            `Webhook OK (${whRes.status ?? 200})`,
+            `${rule.webhookMethod ?? 'GET'} ${rule.webhookUrl}`,
+            true
+          );
+        } else {
+          appendLog(
+            'error',
+            `Webhook fehlgeschlagen`,
+            whRes.error || 'Unbekannter Fehler',
+            false
+          );
+          if (isManualTest && !wantsShortcut) {
+            Alert.alert('Webhook fehlgeschlagen', whRes.error || 'Unbekannter Fehler');
           }
         }
-      } else {
-        if (rule.haptic) void triggerHaptic('error');
-        appendLog(
-          'error',
-          `Kurzbefehl fehlgeschlagen: ${rule.shortcutName}`,
-          res.error || 'Unbekannter Fehler',
-          false
-        );
-        if (isManualTest) {
-          Alert.alert('Kurzbefehl konnte nicht geöffnet werden', res.error || 'Unbekannter Fehler');
+      }
+
+      // 2) Apple Shortcut (foreground: instant; background/locked: lockscreen tap notification)
+      if (wantsShortcut && rule.shortcutName.trim()) {
+        const isForeground = isManualTest || appStateRef.current === 'active';
+        if (isForeground) {
+          const res = await runAppleShortcut(rule.shortcutName, formattedInput);
+          if (res.ok) {
+            anySuccess = true;
+            appendLog(
+              'shortcut',
+              `Kurzbefehl: ${rule.shortcutName}`,
+              `${isManualTest ? 'Manueller Test' : `XDK Event ${rule.eventCode}`}${
+                formattedInput ? ` • Input: "${formattedInput}"` : ''
+              }`,
+              true
+            );
+          } else {
+            if (rule.haptic) void triggerHaptic('error');
+            appendLog(
+              'error',
+              `Kurzbefehl fehlgeschlagen: ${rule.shortcutName}`,
+              res.error || 'Unbekannter Fehler',
+              false
+            );
+            if (isManualTest) {
+              Alert.alert(
+                'Kurzbefehl konnte nicht geöffnet werden',
+                res.error || 'Unbekannter Fehler'
+              );
+            }
+          }
+        } else {
+          anySuccess = true;
+          await sendLockscreenShortcutNotification(
+            rule.label,
+            rule.shortcutName,
+            formattedInput
+          );
+          appendLog(
+            'shortcut',
+            `Sperrbildschirm-Mitteilung: ${rule.shortcutName}`,
+            `Hintergrund-Event ${rule.eventCode} → Tippen startet Kurzbefehl`,
+            true
+          );
+        }
+      }
+
+      if (anySuccess && rule.ledAck && connectionStateRef.current === 'connected') {
+        try {
+          await xdkBle.sendCommand('L:OK');
+        } catch {
+          // ignore LED ack failure
         }
       }
     },
@@ -194,9 +286,15 @@ function MainApp() {
 
       if (!settingsRef.current.globalShortcutEnabled) return;
 
-      const matching = rulesRef.current.filter(
-        (r) => r.enabled && r.eventCode === code && r.shortcutName.trim().length > 0
-      );
+      const matching = rulesRef.current.filter((r) => {
+        if (!r.enabled || r.eventCode !== code) return false;
+        const m = r.actionMode ?? 'shortcut';
+        const hasShortcut = r.shortcutName.trim().length > 0;
+        const hasWebhook = Boolean(r.webhookUrl?.trim());
+        if (m === 'webhook') return hasWebhook;
+        if (m === 'both') return hasShortcut || hasWebhook;
+        return hasShortcut;
+      });
 
       for (const rule of matching) {
         void executeRule(rule, false);

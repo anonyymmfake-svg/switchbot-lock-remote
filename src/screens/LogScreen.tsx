@@ -23,6 +23,7 @@ const FILTERS: { key: LogFilter; label: string }[] = [
   { key: 'button', label: 'Taster' },
   { key: 'sensor', label: 'Sensoren' },
   { key: 'shortcut', label: 'Kurzbefehle' },
+  { key: 'webhook', label: 'Webhooks' },
   { key: 'ble', label: 'BLE' },
   { key: 'error', label: 'Fehler' },
 ];
@@ -113,7 +114,7 @@ export function LogScreen({ logs, onClearLogs }: LogScreenProps) {
           filtered.map((entry) => {
             const color = !entry.success
               ? COLORS.danger
-              : entry.category === 'shortcut'
+              : entry.category === 'shortcut' || entry.category === 'webhook'
               ? COLORS.success
               : entry.category === 'ble'
               ? COLORS.primary
@@ -125,6 +126,8 @@ export function LogScreen({ logs, onClearLogs }: LogScreenProps) {
               ? 'alert-circle'
               : entry.category === 'shortcut'
               ? 'layers'
+              : entry.category === 'webhook'
+              ? 'globe'
               : entry.category === 'ble'
               ? 'bluetooth'
               : entry.category === 'sensor'

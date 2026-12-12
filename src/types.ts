@@ -19,12 +19,20 @@ export type XdkEventCode =
 
 export type TriggerCategory = 'button' | 'motion' | 'audio' | 'environment';
 
+export type RuleActionMode = 'shortcut' | 'webhook' | 'both';
+
+export type WebhookMethod = 'GET' | 'POST';
+
 export interface ShortcutRule {
   id: string;
   eventCode: XdkEventCode;
   label: string;
+  actionMode?: RuleActionMode;
   shortcutName: string;
   inputText: string;
+  webhookUrl?: string;
+  webhookMethod?: WebhookMethod;
+  webhookBody?: string;
   enabled: boolean;
   cooldownSeconds: number;
   ledAck: boolean;
@@ -62,7 +70,7 @@ export type BleConnectionState =
   | 'connecting'
   | 'connected';
 
-export type LogCategory = 'button' | 'sensor' | 'shortcut' | 'ble' | 'error';
+export type LogCategory = 'button' | 'sensor' | 'shortcut' | 'webhook' | 'ble' | 'error';
 
 export interface ActivityLogEntry {
   id: string;

@@ -1,7 +1,7 @@
 import { Linking } from 'react-native';
-import { SensorTelemetry, XdkEventCode } from '../types';
+import { SensorTelemetry, WebhookMethod, XdkEventCode } from '../types';
 
-export function formatShortcutInput(
+export function formatTemplate(
   template: string,
   eventCode: XdkEventCode,
   telemetry: SensorTelemetry
@@ -11,17 +11,19 @@ export function formatShortcutInput(
     .replace(/\{\{event\}\}/gi, eventCode)
     .replace(
       /\{\{temp\}\}/gi,
-      telemetry.temperatureC != null ? telemetry.temperatureC.toFixed(1) : '—'
+      telemetry.temperatureC != null ? telemetry.temperatureC.toFixed(1) : '0'
     )
     .replace(
       /\{\{hum\}\}/gi,
-      telemetry.humidityPct != null ? String(Math.round(telemetry.humidityPct)) : '—'
+      telemetry.humidityPct != null ? String(Math.round(telemetry.humidityPct)) : '0'
     )
     .replace(
       /\{\{lux\}\}/gi,
-      telemetry.lightLux != null ? String(Math.round(telemetry.lightLux)) : '—'
+      telemetry.lightLux != null ? String(Math.round(telemetry.lightLux)) : '0'
     );
 }
+
+export const formatShortcutInput = formatTemplate;
 
 export function buildShortcutUrl(shortcutName: string, inputText?: string): string {
   const cleanName = shortcutName.trim();
@@ -62,6 +64,57 @@ export async function runAppleShortcut(
       ok: false,
       url,
       error: err instanceof Error ? err.message : 'Fehler beim Öffnen von Kurzbefehle',
+    };
+  }
+}
+
+/**
+ * Executes an HTTP webhook (GET or POST).
+ * Works 100% in the background on iOS even when the screen is locked!
+ */
+export async function triggerWebhook(
+  urlTemplate: string,
+  method: WebhookMethod,
+  bodyTemplate: string | undefined,
+  eventCode: XdkEventCode,
+  telemetry: SensorTelemetry
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const url = formatTemplate(urlTemplate, eventCode, telemetry).trim();
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return { ok: false, error: 'Ungültige Webhook-URL (muss mit http:// oder https:// beginnen).' };
+  }
+
+  try {
+    const init: RequestInit = { method };
+    if (method === 'POST') {
+      const formattedBody = bodyTemplate
+        ? formatTemplate(bodyTemplate, eventCode, telemetry)
+        : JSON.stringify({
+            event: eventCode,
+            temp: telemetry.temperatureC,
+            hum: telemetry.humidityPct,
+            lux: telemetry.lightLux,
+          });
+      const isJson = formattedBody.trim().startsWith('{') || formattedBody.trim().startsWith('[');
+      init.headers = {
+        'Content-Type': isJson ? 'application/json' : 'text/plain; charset=utf-8',
+      };
+      init.body = formattedBody;
+    }
+
+    const response = await fetch(url, init);
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: `HTTP ${response.status} ${response.statusText || ''}`.trim(),
+      };
+    }
+    return { ok: true, status: response.status };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Webhook-Anfrage fehlgeschlagen',
     };
   }
 }

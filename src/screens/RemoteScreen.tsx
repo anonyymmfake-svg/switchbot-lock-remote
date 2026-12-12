@@ -24,8 +24,10 @@ import {
   BleConnectionState,
   IoniconName,
   LastEventBanner,
+  RuleActionMode,
   ShortcutRule,
   TriggerCategory,
+  WebhookMethod,
   XdkEventCode,
 } from '../types';
 
@@ -69,8 +71,12 @@ export function RemoteScreen({
   // Modal fields
   const [eventCode, setEventCode] = useState<XdkEventCode>('B1S');
   const [label, setLabel] = useState('');
+  const [actionMode, setActionMode] = useState<RuleActionMode>('shortcut');
   const [shortcutName, setShortcutName] = useState('');
   const [inputText, setInputText] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookMethod, setWebhookMethod] = useState<WebhookMethod>('GET');
+  const [webhookBody, setWebhookBody] = useState('');
   const [cooldownStr, setCooldownStr] = useState('2');
   const [enabled, setEnabled] = useState(true);
   const [ledAck, setLedAck] = useState(true);
@@ -93,8 +99,12 @@ export function RemoteScreen({
     setEditingId(null);
     setEventCode('B1S');
     setLabel(meta.title);
+    setActionMode('shortcut');
     setShortcutName('');
     setInputText('');
+    setWebhookUrl('');
+    setWebhookMethod('GET');
+    setWebhookBody('');
     setCooldownStr('2');
     setEnabled(true);
     setLedAck(true);
@@ -108,8 +118,12 @@ export function RemoteScreen({
     setEditingId(rule.id);
     setEventCode(rule.eventCode);
     setLabel(rule.label);
+    setActionMode(rule.actionMode ?? 'shortcut');
     setShortcutName(rule.shortcutName);
     setInputText(rule.inputText);
+    setWebhookUrl(rule.webhookUrl ?? '');
+    setWebhookMethod(rule.webhookMethod ?? 'GET');
+    setWebhookBody(rule.webhookBody ?? '');
     setCooldownStr(String(rule.cooldownSeconds));
     setEnabled(rule.enabled);
     setLedAck(rule.ledAck);
@@ -131,10 +145,18 @@ export function RemoteScreen({
 
   const handleSave = () => {
     const cleanShortcut = shortcutName.trim();
-    if (!cleanShortcut) {
+    const cleanUrl = webhookUrl.trim();
+    if ((actionMode === 'shortcut' || actionMode === 'both') && !cleanShortcut) {
       Alert.alert(
         'Kurzbefehl-Name fehlt',
         'Gib den exakten Namen deines Apple Kurzbefehls ein (z. B. „Musik Play/Pause“).'
+      );
+      return;
+    }
+    if ((actionMode === 'webhook' || actionMode === 'both') && !/^https?:\/\//i.test(cleanUrl)) {
+      Alert.alert(
+        'Webhook-URL fehlt',
+        'Gib eine gültige URL ein (beginnend mit http:// oder https://).'
       );
       return;
     }
@@ -143,8 +165,12 @@ export function RemoteScreen({
       id: editingId ?? `rule-${Date.now()}`,
       eventCode,
       label: label.trim() || getEventMeta(eventCode).title,
+      actionMode,
       shortcutName: cleanShortcut,
       inputText: inputText.trim(),
+      webhookUrl: cleanUrl,
+      webhookMethod,
+      webhookBody: webhookBody.trim(),
       enabled,
       cooldownSeconds: cd,
       ledAck,
@@ -323,9 +349,17 @@ export function RemoteScreen({
                 </View>
 
                 <View style={styles.shortcutLine}>
-                  <Ionicons name="layers-outline" size={13} color={COLORS.cyan} />
+                  <Ionicons
+                    name={(rule.actionMode ?? 'shortcut') === 'webhook' ? 'globe-outline' : 'layers-outline'}
+                    size={13}
+                    color={(rule.actionMode ?? 'shortcut') === 'webhook' ? COLORS.success : COLORS.cyan}
+                  />
                   <Text style={styles.shortcutName} numberOfLines={1}>
-                    {rule.shortcutName || 'Kein Kurzbefehl gesetzt'}
+                    {(rule.actionMode ?? 'shortcut') === 'webhook'
+                      ? `Webhook (Hintergrund): ${rule.webhookUrl || '—'}`
+                      : (rule.actionMode ?? 'shortcut') === 'both'
+                      ? `${rule.shortcutName} + Webhook`
+                      : rule.shortcutName || 'Kein Kurzbefehl gesetzt'}
                   </Text>
                 </View>
 
@@ -414,26 +448,120 @@ export function RemoteScreen({
                 placeholderTextColor={COLORS.textMuted}
               />
 
-              <Text style={styles.fieldLabel}>Apple Kurzbefehl-Name (exakt!)</Text>
-              <TextInput
-                style={styles.input}
-                value={shortcutName}
-                onChangeText={setShortcutName}
-                placeholder="z. B. Musik Play/Pause"
-                placeholderTextColor={COLORS.textMuted}
-                autoCorrect={false}
-              />
+              <Text style={styles.fieldLabel}>Aktionstyp</Text>
+              <View style={styles.modeRow}>
+                {(
+                  [
+                    { key: 'shortcut', label: 'Kurzbefehl' },
+                    { key: 'webhook', label: 'Webhook (BG)' },
+                    { key: 'both', label: 'Beides' },
+                  ] as { key: RuleActionMode; label: string }[]
+                ).map((m) => (
+                  <TouchableOpacity
+                    key={m.key}
+                    onPress={() => setActionMode(m.key)}
+                    style={[
+                      styles.modeBtn,
+                      actionMode === m.key && {
+                        backgroundColor: COLORS.primarySoft,
+                        borderColor: COLORS.primary,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.modeBtnText,
+                        actionMode === m.key && { color: COLORS.primary, fontWeight: '700' },
+                      ]}
+                    >
+                      {m.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
 
-              <Text style={styles.fieldLabel}>
-                Optionaler Eingabetext (Platzhalter: {'{{temp}}'}, {'{{hum}}'}, {'{{lux}}'}, {'{{event}}'})
-              </Text>
-              <TextInput
-                style={styles.input}
-                value={inputText}
-                onChangeText={setInputText}
-                placeholder="Leer lassen oder z. B. {{temp}} °C"
-                placeholderTextColor={COLORS.textMuted}
-              />
+              {(actionMode === 'shortcut' || actionMode === 'both') && (
+                <>
+                  <Text style={styles.fieldLabel}>Apple Kurzbefehl-Name (exakt!)</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={shortcutName}
+                    onChangeText={setShortcutName}
+                    placeholder="z. B. Musik Play/Pause"
+                    placeholderTextColor={COLORS.textMuted}
+                    autoCorrect={false}
+                  />
+
+                  <Text style={styles.fieldLabel}>
+                    Optionaler Eingabetext (Platzhalter: {'{{temp}}'}, {'{{hum}}'}, {'{{lux}}'}, {'{{event}}'})
+                  </Text>
+                  <TextInput
+                    style={styles.input}
+                    value={inputText}
+                    onChangeText={setInputText}
+                    placeholder="Leer lassen oder z. B. {{temp}} °C"
+                    placeholderTextColor={COLORS.textMuted}
+                  />
+                </>
+              )}
+
+              {(actionMode === 'webhook' || actionMode === 'both') && (
+                <>
+                  <Text style={styles.fieldLabel}>
+                    HTTP-Webhook URL (läuft 100 % im Hintergrund & gesperrt!)
+                  </Text>
+                  <TextInput
+                    style={styles.input}
+                    value={webhookUrl}
+                    onChangeText={setWebhookUrl}
+                    placeholder="https://maker.ifttt.com/... oder http://192.168.1.x/..."
+                    placeholderTextColor={COLORS.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+
+                  <Text style={styles.fieldLabel}>HTTP-Methode</Text>
+                  <View style={styles.modeRow}>
+                    {(['GET', 'POST'] as WebhookMethod[]).map((m) => (
+                      <TouchableOpacity
+                        key={m}
+                        onPress={() => setWebhookMethod(m)}
+                        style={[
+                          styles.modeBtn,
+                          webhookMethod === m && {
+                            backgroundColor: COLORS.successSoft,
+                            borderColor: COLORS.success,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.modeBtnText,
+                            webhookMethod === m && { color: COLORS.success, fontWeight: '700' },
+                          ]}
+                        >
+                          {m}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {webhookMethod === 'POST' && (
+                    <>
+                      <Text style={styles.fieldLabel}>POST Body (optional JSON/Text)</Text>
+                      <TextInput
+                        style={styles.input}
+                        value={webhookBody}
+                        onChangeText={setWebhookBody}
+                        placeholder='{"event":"{{event}}","temp":{{temp}}}'
+                        placeholderTextColor={COLORS.textMuted}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+                    </>
+                  )}
+                </>
+              )}
 
               <Text style={styles.fieldLabel}>Cooldown (Sekunden)</Text>
               <TextInput
@@ -727,6 +855,17 @@ const styles = StyleSheet.create({
   },
   eventOptionCode: { color: COLORS.text, fontSize: 12, fontWeight: '800' },
   eventOptionTitle: { color: COLORS.textSecondary, fontSize: 11, marginTop: 2 },
+  modeRow: { flexDirection: 'row', gap: 8 },
+  modeBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: COLORS.surfaceAlt,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+  },
+  modeBtnText: { color: COLORS.textSecondary, fontSize: 12, fontWeight: '600' },
   paletteRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   colorSwatch: {
     width: 32,

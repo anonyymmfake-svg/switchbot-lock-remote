@@ -94,7 +94,12 @@ class XdkBleClient {
       throw new Error('Bluetooth LE ist nur auf iOS/Android verfügbar (nutze den Demo-Modus).');
     }
     if (!this.manager) {
-      this.manager = new BleManager();
+      this.manager = new BleManager({
+        restoreStateIdentifier: 'com.pottsau.xdkshortcutremote.ble',
+        restoreStateFunction: () => {
+          // Allows iOS CoreBluetooth to keep & wake BLE peripheral sessions in the background
+        },
+      });
     }
     return this.manager;
   }

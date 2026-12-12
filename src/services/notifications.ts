@@ -39,6 +39,41 @@ export async function sendMotionAlarmNotification(detail: string): Promise<void>
   }
 }
 
+export async function sendNoiseAlarmNotification(detail: string): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: '🔊 Lautes Geräusch am XDK!',
+        body: detail || 'Geräusch-Schwelle am Bosch XDK 110 überschritten.',
+        sound: true,
+      },
+      trigger: null,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function sendLightAlarmNotification(
+  turnedOn: boolean,
+  detail: string
+): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: turnedOn ? '💡 Licht wurde eingeschaltet!' : '🌙 Licht wurde ausgeschaltet!',
+        body: detail || (turnedOn ? 'Helligkeit am XDK gestiegen.' : 'Es ist dunkel am XDK.'),
+        sound: true,
+      },
+      trigger: null,
+    });
+  } catch {
+    // ignore
+  }
+}
+
 export async function sendLockscreenShortcutNotification(
   ruleLabel: string,
   shortcutName: string,

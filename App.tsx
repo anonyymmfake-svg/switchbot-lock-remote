@@ -20,15 +20,23 @@ import {
 } from './src/defaults';
 import {
   requestNotificationPermission,
+  sendLightAlarmNotification,
   sendLockscreenShortcutNotification,
   sendMotionAlarmNotification,
+  sendNoiseAlarmNotification,
 } from './src/services/notifications';
 import {
   formatShortcutInput,
   runAppleShortcut,
   triggerWebhook,
 } from './src/services/shortcuts';
-import { encodeButtonAlarmCommand, ParsedXdkPacket, xdkBle } from './src/services/xdkBle';
+import {
+  encodeButtonAlarmCommand,
+  encodeLightAlarmCommand,
+  encodeNoiseAlarmCommand,
+  ParsedXdkPacket,
+  xdkBle,
+} from './src/services/xdkBle';
 import {
   loadAllData,
   resetAllData,
@@ -42,9 +50,11 @@ import {
   AppSettings,
   BleConnectionState,
   BleDiscoveredDevice,
+  ButtonGestureKey,
   HardwareButtonAlarmAction,
   IoniconName,
   LastEventBanner,
+  LightAlarmMode,
   LogCategory,
   SensorTelemetry,
   SensorThresholds,
@@ -53,7 +63,7 @@ import {
   XdkEventCode,
 } from './src/types';
 import { RemoteScreen } from './src/screens/RemoteScreen';
-import { SensorsScreen } from './src/screens/SensorsScreen';
+import { ActiveAlertBanner, SensorsScreen } from './src/screens/SensorsScreen';
 import { ConnectScreen } from './src/screens/ConnectScreen';
 import { LogScreen } from './src/screens/LogScreen';
 import { SetupScreen } from './src/screens/SetupScreen';
@@ -94,7 +104,7 @@ function MainApp() {
   const [discoveredDevices, setDiscoveredDevices] = useState<BleDiscoveredDevice[]>([]);
   const [bleError, setBleError] = useState<string | null>(null);
   const [lastEvent, setLastEvent] = useState<LastEventBanner | null>(null);
-  const [lastMotionAt, setLastMotionAt] = useState<string | null>(null);
+  const [activeAlert, setActiveAlert] = useState<ActiveAlertBanner | null>(null);
 
   const [telemetry, setTelemetry] = useState<SensorTelemetry>({
     temperatureC: null,
@@ -120,6 +130,8 @@ function MainApp() {
 
   const cooldownMapRef = useRef<Record<string, number>>({});
   const lastMotionNotifAtRef = useRef<number>(0);
+  const lastNoiseNotifAtRef = useRef<number>(0);
+  const lastLightNotifAtRef = useRef<number>(0);
   const lastXdkAlarmSyncAtRef = useRef<number>(0);
   const manualDisconnectRef = useRef<boolean>(false);
   const autoReconnectingRef = useRef<boolean>(false);
@@ -305,13 +317,20 @@ function MainApp() {
       const logCat: LogCategory = meta.category === 'button' ? 'button' : 'sensor';
       appendLog(logCat, `XDK Event: ${meta.title}`, `${sourceLabel} (${code})`, true);
 
-      // Dedicated Motion Alarm handling (always works when motionAlarmEnabled is on!)
+      const now = Date.now();
+      const timeStr = new Date(now).toLocaleTimeString('de-DE');
+
+      // 1. Motion Alarm handling
       if (
         (code === 'MOV' || code === 'SHK' || code === 'TAP') &&
         settingsRef.current.motionAlarmEnabled
       ) {
-        const now = Date.now();
-        setLastMotionAt(new Date(now).toISOString());
+        setActiveAlert({
+          title: 'Bewegung am XDK erkannt!',
+          subtitle: `Ausgelöst um ${timeStr}`,
+          color: COLORS.danger,
+          icon: 'warning',
+        });
         void triggerHaptic('error');
         if (
           settingsRef.current.motionNotifyOnPhone &&
@@ -327,38 +346,106 @@ function MainApp() {
         }
       }
 
-      // Hardware Button 1 / 2 -> Alarm action fallback (for Demo mode or older XDK firmware without A:1/A:0)
-      if (code === 'B1S' || code === 'B2S') {
-        const recentXdkSync = Date.now() - lastXdkAlarmSyncAtRef.current < 800;
+      // 2. Loud Noise Alarm handling
+      if (code === 'CLP' && settingsRef.current.noiseAlarmEnabled) {
+        const mv = telemetryRef.current.noiseMv;
+        setActiveAlert({
+          title: 'Lautes Geräusch erkannt!',
+          subtitle: `Ausgelöst um ${timeStr}${mv != null ? ` • ${Math.round(mv)} mV` : ''}`,
+          color: COLORS.purple,
+          icon: 'mic',
+        });
+        void triggerHaptic('error');
+        if (
+          settingsRef.current.motionNotifyOnPhone &&
+          now - lastNoiseNotifAtRef.current >= 4000
+        ) {
+          lastNoiseNotifAtRef.current = now;
+          void sendNoiseAlarmNotification(
+            `Lautes Geräusch am Bosch XDK 110 erkannt${mv != null ? ` (${Math.round(mv)} mV)` : ''}`
+          );
+        }
+      }
+
+      // 3. Light ON / OFF Alarm handling
+      if ((code === 'BRT' || code === 'DRK') && settingsRef.current.lightAlarmEnabled) {
+        const turnedOn = code === 'BRT';
+        const mode = settingsRef.current.lightAlarmMode ?? 'both';
+        const allowed =
+          mode === 'both' || (mode === 'on' && turnedOn) || (mode === 'off' && !turnedOn);
+        if (allowed) {
+          const lx = telemetryRef.current.lightLux;
+          setActiveAlert({
+            title: turnedOn ? 'Licht wurde eingeschaltet!' : 'Licht wurde ausgeschaltet!',
+            subtitle: `Erkannt um ${timeStr}${lx != null ? ` • ${Math.round(lx)} lx` : ''}`,
+            color: turnedOn ? COLORS.warning : COLORS.cyan,
+            icon: turnedOn ? 'sunny' : 'moon',
+          });
+          void triggerHaptic('medium');
+          if (
+            settingsRef.current.motionNotifyOnPhone &&
+            now - lastLightNotifAtRef.current >= 4000
+          ) {
+            lastLightNotifAtRef.current = now;
+            void sendLightAlarmNotification(
+              turnedOn,
+              `${turnedOn ? 'Licht AN' : 'Licht AUS'} am XDK 110${lx != null ? ` (${Math.round(lx)} lx)` : ''}`
+            );
+          }
+        }
+      }
+
+      // 4. Hardware Button gesture fallback (for Demo mode or before XDK sends A:m,n,l)
+      if (
+        code === 'B1S' ||
+        code === 'B1D' ||
+        code === 'B1L' ||
+        code === 'B2S' ||
+        code === 'B2D' ||
+        code === 'B2L'
+      ) {
+        const recentXdkSync = now - lastXdkAlarmSyncAtRef.current < 800;
         if (!recentXdkSync) {
-          const action =
-            code === 'B1S'
-              ? settingsRef.current.button1AlarmAction ?? 'arm'
-              : settingsRef.current.button2AlarmAction ?? 'disarm';
+          const s = settingsRef.current;
+          const gestureMap: Record<string, HardwareButtonAlarmAction | undefined> = {
+            B1S: s.button1ShortAction,
+            B1D: s.button1DoubleAction,
+            B1L: s.button1LongAction,
+            B2S: s.button2ShortAction,
+            B2D: s.button2DoubleAction,
+            B2L: s.button2LongAction,
+          };
+          const action = gestureMap[code] ?? 'none';
           if (action !== 'none') {
-            const nextArmed =
-              action === 'arm'
-                ? true
-                : action === 'disarm'
-                ? false
-                : !settingsRef.current.motionAlarmEnabled;
-            if (nextArmed !== settingsRef.current.motionAlarmEnabled) {
-              setSettings((prev) => {
-                const next = { ...prev, motionAlarmEnabled: nextArmed };
-                void saveSettings(next);
-                return next;
-              });
-              void triggerHaptic('medium');
-              appendLog(
-                'button',
-                nextArmed ? 'Bewegungsalarm eingeschaltet' : 'Bewegungsalarm ausgeschaltet',
-                `Ausgelöst über ${code === 'B1S' ? 'Taste 1 (B1)' : 'Taste 2 (B2)'}`,
-                true
-              );
-              if (connectionStateRef.current === 'connected') {
-                void xdkBle.sendCommand(nextArmed ? 'M:1' : 'M:0').catch(() => {});
-              }
+            let nextM = s.motionAlarmEnabled;
+            let nextN = s.noiseAlarmEnabled;
+            let nextL = s.lightAlarmEnabled;
+            if (action === 'arm') nextM = true;
+            else if (action === 'disarm') nextM = false;
+            else if (action === 'toggle') nextM = !nextM;
+            else if (action === 'toggle_noise') nextN = !nextN;
+            else if (action === 'toggle_light') nextL = !nextL;
+            else if (action === 'arm_all') {
+              nextM = true;
+              nextN = true;
+              nextL = true;
+            } else if (action === 'disarm_all') {
+              nextM = false;
+              nextN = false;
+              nextL = false;
             }
+
+            setSettings((prev) => {
+              const next = {
+                ...prev,
+                motionAlarmEnabled: nextM,
+                noiseAlarmEnabled: nextN,
+                lightAlarmEnabled: nextL,
+              };
+              void saveSettings(next);
+              return next;
+            });
+            void triggerHaptic('medium');
           }
         }
       }
@@ -415,18 +502,32 @@ function MainApp() {
 
       if (packet.kind === 'alarmState') {
         lastXdkAlarmSyncAtRef.current = Date.now();
-        const prevArmed = settingsRef.current.motionAlarmEnabled;
-        if (prevArmed !== packet.armed) {
-          setSettings((prev) => {
-            const next = { ...prev, motionAlarmEnabled: packet.armed };
+        const prev = settingsRef.current;
+        const nextM = packet.motionArmed;
+        const nextN = packet.noiseArmed ?? prev.noiseAlarmEnabled;
+        const nextL = packet.lightArmed ?? prev.lightAlarmEnabled;
+        if (
+          prev.motionAlarmEnabled !== nextM ||
+          prev.noiseAlarmEnabled !== nextN ||
+          prev.lightAlarmEnabled !== nextL
+        ) {
+          setSettings((cur) => {
+            const next = {
+              ...cur,
+              motionAlarmEnabled: nextM,
+              noiseAlarmEnabled: nextN,
+              lightAlarmEnabled: nextL,
+            };
             void saveSettings(next);
             return next;
           });
           void triggerHaptic('medium');
           appendLog(
             'button',
-            packet.armed ? 'Bewegungsalarm eingeschaltet' : 'Bewegungsalarm ausgeschaltet',
-            'Direkt über XDK-Taste umgeschaltet',
+            'Alarm-Status per XDK-Taste geändert',
+            `Bewegung: ${nextM ? 'AN' : 'AUS'} • Geräusch: ${nextN ? 'AN' : 'AUS'} • Licht: ${
+              nextL ? 'AN' : 'AUS'
+            }`,
             true
           );
         }
@@ -435,26 +536,30 @@ function MainApp() {
     [appendLog, handleIncomingEvent]
   );
 
-  const syncAlarmConfigToXdk = useCallback(
-    async (
-      armed: boolean,
-      sensitivityMg: number,
-      b1Action: HardwareButtonAlarmAction,
-      b2Action: HardwareButtonAlarmAction
-    ) => {
-      if (connectionStateRef.current !== 'connected') return;
-      try {
-        await xdkBle.sendCommand(armed ? 'M:1' : 'M:0');
-        await new Promise((r) => setTimeout(r, 150));
-        await xdkBle.sendCommand(`S:${Math.round(sensitivityMg)}`);
-        await new Promise((r) => setTimeout(r, 150));
-        await xdkBle.sendCommand(encodeButtonAlarmCommand(b1Action, b2Action));
-      } catch {
-        // ignore sync errors
-      }
-    },
-    []
-  );
+  const syncAlarmConfigToXdk = useCallback(async (s: AppSettings) => {
+    if (connectionStateRef.current !== 'connected') return;
+    try {
+      await xdkBle.sendCommand(s.motionAlarmEnabled ? 'M:1' : 'M:0');
+      await new Promise((r) => setTimeout(r, 120));
+      await xdkBle.sendCommand(`S:${Math.round(s.motionSensitivityMg)}`);
+      await new Promise((r) => setTimeout(r, 120));
+      await xdkBle.sendCommand(
+        encodeNoiseAlarmCommand(Boolean(s.noiseAlarmEnabled), s.noiseThresholdMv ?? 140)
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      await xdkBle.sendCommand(
+        encodeLightAlarmCommand(
+          Boolean(s.lightAlarmEnabled),
+          s.lightAlarmMode ?? 'both',
+          s.lightThresholdLux ?? 80
+        )
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      await xdkBle.sendCommand(encodeButtonAlarmCommand(s));
+    } catch {
+      // ignore sync errors
+    }
+  }, []);
 
   const connectToDevice = useCallback(
     async (deviceId: string, fallbackName: string, isAuto = false): Promise<boolean> => {
@@ -494,13 +599,8 @@ function MainApp() {
           return next;
         });
         appendLog('ble', `Verbunden: ${res.name}`, `BLE ID: ${res.id}`, true);
-        // Sync motion alarm state + sensitivity + button mapping & request fresh sensors
-        await syncAlarmConfigToXdk(
-          settingsRef.current.motionAlarmEnabled,
-          settingsRef.current.motionSensitivityMg,
-          settingsRef.current.button1AlarmAction ?? 'arm',
-          settingsRef.current.button2AlarmAction ?? 'disarm'
-        );
+        // Sync all alarm states, thresholds & button gesture mappings & request fresh sensors
+        await syncAlarmConfigToXdk(settingsRef.current);
         try {
           await xdkBle.sendCommand('PING');
         } catch {
@@ -713,19 +813,90 @@ function MainApp() {
     [handleSendXdkCommand, handleUpdateSettings]
   );
 
-  const handleChangeButtonAlarmAction = useCallback(
-    (button: 1 | 2, action: HardwareButtonAlarmAction) => {
-      const nextB1 =
-        button === 1 ? action : settingsRef.current.button1AlarmAction ?? 'arm';
-      const nextB2 =
-        button === 2 ? action : settingsRef.current.button2AlarmAction ?? 'disarm';
-      handleUpdateSettings(
-        button === 1 ? { button1AlarmAction: action } : { button2AlarmAction: action }
-      );
+  const handleToggleNoiseAlarm = useCallback(
+    (enabled: boolean) => {
+      const mv = settingsRef.current.noiseThresholdMv ?? 140;
+      handleUpdateSettings({ noiseAlarmEnabled: enabled });
       if (connectionStateRef.current === 'connected') {
         void handleSendXdkCommand(
-          encodeButtonAlarmCommand(nextB1, nextB2),
-          `Taste ${button} → ${action}`
+          encodeNoiseAlarmCommand(enabled, mv),
+          enabled ? 'Geräusch-Alarm aktiv' : 'Geräusch-Alarm aus'
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleChangeNoiseThreshold = useCallback(
+    (mv: number) => {
+      const enabled = Boolean(settingsRef.current.noiseAlarmEnabled);
+      handleUpdateSettings({ noiseThresholdMv: mv });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeNoiseAlarmCommand(enabled, mv),
+          `Geräusch-Schwelle ${mv} mV`
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleToggleLightAlarm = useCallback(
+    (enabled: boolean) => {
+      const mode = settingsRef.current.lightAlarmMode ?? 'both';
+      const lux = settingsRef.current.lightThresholdLux ?? 80;
+      handleUpdateSettings({ lightAlarmEnabled: enabled });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeLightAlarmCommand(enabled, mode, lux),
+          enabled ? 'Licht-Alarm aktiv' : 'Licht-Alarm aus'
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleChangeLightMode = useCallback(
+    (mode: LightAlarmMode) => {
+      const enabled = Boolean(settingsRef.current.lightAlarmEnabled);
+      const lux = settingsRef.current.lightThresholdLux ?? 80;
+      handleUpdateSettings({ lightAlarmMode: mode });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeLightAlarmCommand(enabled, mode, lux),
+          `Licht-Alarm Modus: ${mode}`
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleChangeLightThreshold = useCallback(
+    (lux: number) => {
+      const enabled = Boolean(settingsRef.current.lightAlarmEnabled);
+      const mode = settingsRef.current.lightAlarmMode ?? 'both';
+      handleUpdateSettings({ lightThresholdLux: lux });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeLightAlarmCommand(enabled, mode, lux),
+          `Licht-Grenze ${lux} lx`
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
+  const handleChangeButtonGestureAction = useCallback(
+    (gestureKey: ButtonGestureKey, action: HardwareButtonAlarmAction) => {
+      const nextSettings: AppSettings = {
+        ...settingsRef.current,
+        [gestureKey]: action,
+      };
+      handleUpdateSettings({ [gestureKey]: action });
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeButtonAlarmCommand(nextSettings),
+          `Tasten-Geste aktualisiert`
         );
       }
     },
@@ -751,7 +922,7 @@ function MainApp() {
     setThresholds(DEFAULT_THRESHOLDS);
     setLogs([]);
     setLastEvent(null);
-    setLastMotionAt(null);
+    setActiveAlert(null);
   }, []);
 
   if (!hydrated) {
@@ -830,12 +1001,17 @@ function MainApp() {
             connectionState={connectionState}
             connectedDeviceName={connectedDeviceName}
             telemetry={telemetry}
-            lastMotionAt={lastMotionAt}
+            activeAlert={activeAlert}
             onToggleMotionAlarm={handleToggleMotionAlarm}
             onToggleMotionNotify={(v) => handleUpdateSettings({ motionNotifyOnPhone: v })}
             onChangeSensitivity={handleChangeSensitivity}
-            onChangeButtonAlarmAction={handleChangeButtonAlarmAction}
-            onClearMotionAlert={() => setLastMotionAt(null)}
+            onToggleNoiseAlarm={handleToggleNoiseAlarm}
+            onChangeNoiseThreshold={handleChangeNoiseThreshold}
+            onToggleLightAlarm={handleToggleLightAlarm}
+            onChangeLightMode={handleChangeLightMode}
+            onChangeLightThreshold={handleChangeLightThreshold}
+            onChangeButtonGestureAction={handleChangeButtonGestureAction}
+            onClearAlert={() => setActiveAlert(null)}
             onRequestPing={() => void handleSendXdkCommand('PING', 'Sensor-Ping')}
             onGoConnect={() => setActiveTab('connect')}
           />

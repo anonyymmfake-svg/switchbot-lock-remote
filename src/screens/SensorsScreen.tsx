@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Modal,
   ScrollView,
   StyleSheet,
   Switch,
@@ -12,42 +13,165 @@ import { COLORS } from '../theme';
 import {
   AppSettings,
   BleConnectionState,
+  ButtonGestureKey,
   HardwareButtonAlarmAction,
+  IoniconName,
+  LightAlarmMode,
   SensorTelemetry,
 } from '../types';
+
+export interface ActiveAlertBanner {
+  title: string;
+  subtitle: string;
+  color: string;
+  icon: IoniconName;
+}
 
 interface SensorsScreenProps {
   settings: AppSettings;
   connectionState: BleConnectionState;
   connectedDeviceName: string;
   telemetry: SensorTelemetry;
-  lastMotionAt: string | null;
+  activeAlert: ActiveAlertBanner | null;
   onToggleMotionAlarm: (enabled: boolean) => void;
   onToggleMotionNotify: (enabled: boolean) => void;
   onChangeSensitivity: (mg: number) => void;
-  onChangeButtonAlarmAction: (button: 1 | 2, action: HardwareButtonAlarmAction) => void;
-  onClearMotionAlert: () => void;
+  onToggleNoiseAlarm: (enabled: boolean) => void;
+  onChangeNoiseThreshold: (mv: number) => void;
+  onToggleLightAlarm: (enabled: boolean) => void;
+  onChangeLightMode: (mode: LightAlarmMode) => void;
+  onChangeLightThreshold: (lux: number) => void;
+  onChangeButtonGestureAction: (
+    gestureKey: ButtonGestureKey,
+    action: HardwareButtonAlarmAction
+  ) => void;
+  onClearAlert: () => void;
   onRequestPing: () => void;
   onGoConnect: () => void;
 }
 
-const BUTTON_ALARM_OPTIONS: {
-  key: HardwareButtonAlarmAction;
-  label: string;
-  activeColor: string;
-}[] = [
-  { key: 'arm', label: 'Ein', activeColor: COLORS.danger },
-  { key: 'disarm', label: 'Aus', activeColor: COLORS.success },
-  { key: 'toggle', label: 'Wechsel', activeColor: COLORS.primary },
-  { key: 'none', label: 'Inaktiv', activeColor: COLORS.textSecondary },
+type ControlTab = 'motion' | 'noise' | 'light' | 'buttons';
+
+const MOTION_PRESETS = [
+  { label: 'Extrem', mg: 100 },
+  { label: 'Hoch', mg: 220 },
+  { label: 'Mittel', mg: 450 },
+  { label: 'Grob', mg: 900 },
 ];
 
-const SENSITIVITY_PRESETS = [
-  { label: 'Extrem', mg: 100, hint: 'leichtes Antippen' },
-  { label: 'Hoch', mg: 220, hint: 'Anheben / Kippen' },
-  { label: 'Mittel', mg: 450, hint: 'Bewegen / Klopfen' },
-  { label: 'Grob', mg: 900, hint: 'Schütteln' },
+const NOISE_PRESETS = [
+  { label: 'Leise', mv: 80 },
+  { label: 'Normal', mv: 140 },
+  { label: 'Laut', mv: 220 },
+  { label: 'Extrem', mv: 350 },
 ];
+
+const LIGHT_PRESETS = [
+  { label: 'Dunkel', lux: 25 },
+  { label: 'Zimmer', lux: 80 },
+  { label: 'Hell', lux: 200 },
+  { label: 'Sonne', lux: 500 },
+];
+
+const LIGHT_MODES: { key: LightAlarmMode; label: string }[] = [
+  { key: 'both', label: 'Ein & Aus' },
+  { key: 'on', label: 'Nur Licht AN' },
+  { key: 'off', label: 'Nur Licht AUS' },
+];
+
+const ACTION_META: {
+  key: HardwareButtonAlarmAction;
+  label: string;
+  shortLabel: string;
+  color: string;
+  icon: IoniconName;
+}[] = [
+  {
+    key: 'arm',
+    label: 'Bewegungsalarm Einschalten',
+    shortLabel: 'Bewegung Ein',
+    color: COLORS.danger,
+    icon: 'shield-checkmark',
+  },
+  {
+    key: 'disarm',
+    label: 'Bewegungsalarm Ausschalten',
+    shortLabel: 'Bewegung Aus',
+    color: COLORS.success,
+    icon: 'shield-outline',
+  },
+  {
+    key: 'toggle',
+    label: 'Bewegungsalarm Umschalten',
+    shortLabel: 'Bewegung Wechsel',
+    color: COLORS.primary,
+    icon: 'swap-horizontal',
+  },
+  {
+    key: 'toggle_noise',
+    label: 'Geräusch-Alarm Umschalten',
+    shortLabel: 'Geräusch Wechsel',
+    color: COLORS.purple,
+    icon: 'mic',
+  },
+  {
+    key: 'toggle_light',
+    label: 'Licht-Alarm Umschalten',
+    shortLabel: 'Licht Wechsel',
+    color: COLORS.warning,
+    icon: 'sunny',
+  },
+  {
+    key: 'arm_all',
+    label: 'Alle Alarme Einschalten',
+    shortLabel: 'Alle Ein',
+    color: COLORS.danger,
+    icon: 'notifications',
+  },
+  {
+    key: 'disarm_all',
+    label: 'Alle Alarme Ausschalten',
+    shortLabel: 'Alle Aus',
+    color: COLORS.success,
+    icon: 'notifications-off',
+  },
+  {
+    key: 'none',
+    label: 'Keine Alarm-Aktion',
+    shortLabel: 'Inaktiv',
+    color: COLORS.textMuted,
+    icon: 'close-circle-outline',
+  },
+];
+
+const GESTURE_GROUPS: {
+  title: string;
+  badge: string;
+  rows: { key: ButtonGestureKey; label: string; hint: string }[];
+}[] = [
+  {
+    title: 'Taste 1',
+    badge: 'B1',
+    rows: [
+      { key: 'button1ShortAction', label: 'Kurz drücken', hint: '1× antippen' },
+      { key: 'button1DoubleAction', label: '2× drücken', hint: 'Doppelklick' },
+      { key: 'button1LongAction', label: 'Lange drücken', hint: '≥ 0,8 Sek.' },
+    ],
+  },
+  {
+    title: 'Taste 2',
+    badge: 'B2',
+    rows: [
+      { key: 'button2ShortAction', label: 'Kurz drücken', hint: '1× antippen' },
+      { key: 'button2DoubleAction', label: '2× drücken', hint: 'Doppelklick' },
+      { key: 'button2LongAction', label: 'Lange drücken', hint: '≥ 0,8 Sek.' },
+    ],
+  },
+];
+
+function getActionMeta(action: HardwareButtonAlarmAction | undefined) {
+  return ACTION_META.find((a) => a.key === action) ?? ACTION_META[ACTION_META.length - 1];
+}
 
 function clampPct(val: number, min: number, max: number): number {
   return Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
@@ -58,15 +182,26 @@ export function SensorsScreen({
   connectionState,
   connectedDeviceName,
   telemetry,
-  lastMotionAt,
+  activeAlert,
   onToggleMotionAlarm,
   onToggleMotionNotify,
   onChangeSensitivity,
-  onChangeButtonAlarmAction,
-  onClearMotionAlert,
+  onToggleNoiseAlarm,
+  onChangeNoiseThreshold,
+  onToggleLightAlarm,
+  onChangeLightMode,
+  onChangeLightThreshold,
+  onChangeButtonGestureAction,
+  onClearAlert,
   onRequestPing,
   onGoConnect,
 }: SensorsScreenProps) {
+  const [controlTab, setControlTab] = useState<ControlTab>('motion');
+  const [pickingGesture, setPickingGesture] = useState<{
+    key: ButtonGestureKey;
+    title: string;
+  } | null>(null);
+
   const isConnected = connectionState === 'connected';
   const temp = telemetry.temperatureC;
   const hum = telemetry.humidityPct;
@@ -86,212 +221,415 @@ export function SensorsScreen({
       ? COLORS.success
       : COLORS.cyan;
 
-  const adjustSensitivity = (delta: number) => {
-    const next = Math.max(60, Math.min(1800, settings.motionSensitivityMg + delta));
-    onChangeSensitivity(next);
-  };
+  const noiseThreshold = settings.noiseThresholdMv ?? 140;
+  const lightThreshold = settings.lightThresholdLux ?? 80;
+  const lightMode = settings.lightAlarmMode ?? 'both';
+
+  const activeAlarmCount =
+    (settings.motionAlarmEnabled ? 1 : 0) +
+    (settings.noiseAlarmEnabled ? 1 : 0) +
+    (settings.lightAlarmEnabled ? 1 : 0);
 
   return (
     <View style={styles.container}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        {/* Motion Alert Banner (if triggered) */}
-        {lastMotionAt && (
-          <View style={styles.alertBanner}>
-            <View style={styles.alertIconWrap}>
-              <Ionicons name="warning" size={22} color="#FFFFFF" />
+        {/* Active Alert Banner */}
+        {activeAlert && (
+          <View
+            style={[
+              styles.alertBanner,
+              {
+                backgroundColor: `${activeAlert.color}28`,
+                borderColor: activeAlert.color,
+              },
+            ]}
+          >
+            <View style={[styles.alertIconWrap, { backgroundColor: activeAlert.color }]}>
+              <Ionicons name={activeAlert.icon} size={22} color="#FFFFFF" />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.alertTitle}>Bewegung am XDK erkannt!</Text>
-              <Text style={styles.alertSub}>
-                Ausgelöst um {new Date(lastMotionAt).toLocaleTimeString('de-DE')}
-              </Text>
+              <Text style={styles.alertTitle}>{activeAlert.title}</Text>
+              <Text style={styles.alertSub}>{activeAlert.subtitle}</Text>
             </View>
-            <TouchableOpacity onPress={onClearMotionAlert} style={styles.alertDismiss}>
+            <TouchableOpacity onPress={onClearAlert} style={styles.alertDismiss}>
               <Text style={styles.alertDismissText}>OK</Text>
             </TouchableOpacity>
           </View>
         )}
 
-        {/* Motion Alarm Card */}
-        <View
-          style={[
-            styles.card,
-            settings.motionAlarmEnabled && { borderColor: `${COLORS.danger}66` },
-          ]}
-        >
-          <View style={styles.cardHeader}>
-            <View style={styles.titleRow}>
-              <View
-                style={[
-                  styles.iconCircle,
-                  {
-                    backgroundColor: settings.motionAlarmEnabled
-                      ? COLORS.dangerSoft
-                      : COLORS.surfaceAlt,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={settings.motionAlarmEnabled ? 'shield-checkmark' : 'shield-outline'}
-                  size={20}
-                  color={settings.motionAlarmEnabled ? COLORS.danger : COLORS.textMuted}
-                />
-              </View>
-              <View>
-                <Text style={styles.cardTitle}>Bewegungsalarm</Text>
-                <Text style={styles.cardSub}>
-                  {settings.motionAlarmEnabled
-                    ? `Scharf • Schwelle ${settings.motionSensitivityMg} mg`
-                    : 'Aktuell unscharf (deaktiviert)'}
-                </Text>
-              </View>
-            </View>
-
-            <Switch
-              value={settings.motionAlarmEnabled}
-              onValueChange={onToggleMotionAlarm}
-              trackColor={{ false: COLORS.border, true: COLORS.danger }}
-            />
-          </View>
-
-          <View style={styles.inlineSwitchRow}>
-            <View style={{ flex: 1, paddingRight: 10 }}>
-              <Text style={styles.inlineLabel}>iPhone-Nachricht bei Bewegung</Text>
-              <Text style={styles.inlineHint}>
-                Sofortige Mitteilung (auch im Hintergrund / Sperrbildschirm)
+        {/* Unified, Segmented Alarms & Buttons Control Card */}
+        <View style={styles.card}>
+          <View style={styles.cardTopHeader}>
+            <View>
+              <Text style={styles.cardTitle}>Alarme & XDK-Tasten</Text>
+              <Text style={styles.cardSub}>
+                {activeAlarmCount > 0
+                  ? `${activeAlarmCount} von 3 Alarmen aktiv • iPhone & WLAN Push`
+                  : 'Alle Alarme aktuell deaktiviert'}
               </Text>
             </View>
-            <Switch
-              value={settings.motionNotifyOnPhone}
-              onValueChange={onToggleMotionNotify}
-              trackColor={{ false: COLORS.border, true: COLORS.primary }}
-            />
+            <View style={styles.notifyPill}>
+              <Ionicons
+                name={settings.motionNotifyOnPhone ? 'notifications' : 'notifications-off'}
+                size={13}
+                color={settings.motionNotifyOnPhone ? COLORS.primary : COLORS.textMuted}
+              />
+              <Switch
+                value={settings.motionNotifyOnPhone}
+                onValueChange={onToggleMotionNotify}
+                trackColor={{ false: COLORS.border, true: COLORS.primary }}
+                style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }}
+              />
+            </View>
           </View>
 
-          {/* Sensitivity Presets */}
-          <Text style={styles.subLabel}>Empfindlichkeit (live am XDK anpassbar)</Text>
-          <View style={styles.presetRow}>
-            {SENSITIVITY_PRESETS.map((p) => {
-              const active = settings.motionSensitivityMg === p.mg;
+          {/* 4-Segment Switcher */}
+          <View style={styles.segmentBar}>
+            {(
+              [
+                {
+                  key: 'motion' as ControlTab,
+                  label: 'Bewegung',
+                  dotColor: settings.motionAlarmEnabled ? COLORS.danger : null,
+                },
+                {
+                  key: 'noise' as ControlTab,
+                  label: 'Geräusch',
+                  dotColor: settings.noiseAlarmEnabled ? COLORS.purple : null,
+                },
+                {
+                  key: 'light' as ControlTab,
+                  label: 'Licht',
+                  dotColor: settings.lightAlarmEnabled ? COLORS.warning : null,
+                },
+                {
+                  key: 'buttons' as ControlTab,
+                  label: 'Tasten',
+                  dotColor: null,
+                },
+              ]
+            ).map((seg) => {
+              const active = controlTab === seg.key;
               return (
                 <TouchableOpacity
-                  key={p.label}
-                  onPress={() => onChangeSensitivity(p.mg)}
-                  style={[
-                    styles.presetBtn,
-                    active && {
-                      backgroundColor: COLORS.primarySoft,
-                      borderColor: COLORS.primary,
-                    },
-                  ]}
+                  key={seg.key}
+                  onPress={() => setControlTab(seg.key)}
+                  style={[styles.segmentBtn, active && styles.segmentBtnActive]}
                 >
+                  {seg.dotColor && (
+                    <View style={[styles.segDot, { backgroundColor: seg.dotColor }]} />
+                  )}
                   <Text
-                    style={[
-                      styles.presetLabel,
-                      active && { color: COLORS.primary, fontWeight: '800' },
-                    ]}
+                    style={[styles.segmentText, active && styles.segmentTextActive]}
+                    numberOfLines={1}
                   >
-                    {p.label}
+                    {seg.label}
                   </Text>
-                  <Text style={styles.presetSub}>{p.mg} mg</Text>
                 </TouchableOpacity>
               );
             })}
           </View>
 
-          {/* Fine tuning */}
-          <View style={styles.fineRow}>
-            <TouchableOpacity
-              onPress={() => adjustSensitivity(-20)}
-              style={styles.fineBtn}
-            >
-              <Ionicons name="remove" size={16} color={COLORS.text} />
-              <Text style={styles.fineBtnText}>Empfindlicher</Text>
-            </TouchableOpacity>
-            <Text style={styles.fineVal}>{settings.motionSensitivityMg} mg</Text>
-            <TouchableOpacity
-              onPress={() => adjustSensitivity(20)}
-              style={styles.fineBtn}
-            >
-              <Text style={styles.fineBtnText}>Unempfindlicher</Text>
-              <Ionicons name="add" size={16} color={COLORS.text} />
-            </TouchableOpacity>
-          </View>
-
-          {/* Hardware Buttons (B1 & B2) Alarm Mapping */}
-          <View style={styles.hwSection}>
-            <Text style={styles.subLabel}>XDK-Tasten (Alarm direkt am Gerät)</Text>
-
-            <View style={styles.hwRow}>
-              <View style={styles.hwBadge}>
-                <Text style={styles.hwBadgeText}>B1</Text>
+          {/* SEGMENT 1: MOTION */}
+          {controlTab === 'motion' && (
+            <View style={styles.segmentBody}>
+              <View style={styles.switchHeaderRow}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.inlineLabel}>Bewegungsalarm (BMA280)</Text>
+                  <Text style={styles.inlineHint}>
+                    {settings.motionAlarmEnabled
+                      ? `Aktiv • Schwelle ${settings.motionSensitivityMg} mg`
+                      : 'Aktuell unscharf'}
+                  </Text>
+                </View>
+                <Switch
+                  value={settings.motionAlarmEnabled}
+                  onValueChange={onToggleMotionAlarm}
+                  trackColor={{ false: COLORS.border, true: COLORS.danger }}
+                />
               </View>
-              <View style={styles.hwPills}>
-                {BUTTON_ALARM_OPTIONS.map((opt) => {
-                  const active = (settings.button1AlarmAction ?? 'arm') === opt.key;
+
+              <Text style={styles.subLabel}>Empfindlichkeit</Text>
+              <View style={styles.presetRow}>
+                {MOTION_PRESETS.map((p) => {
+                  const active = settings.motionSensitivityMg === p.mg;
                   return (
                     <TouchableOpacity
-                      key={`b1-${opt.key}`}
-                      onPress={() => onChangeButtonAlarmAction(1, opt.key)}
+                      key={p.label}
+                      onPress={() => onChangeSensitivity(p.mg)}
                       style={[
-                        styles.hwPill,
+                        styles.presetBtn,
                         active && {
-                          backgroundColor: `${opt.activeColor}26`,
-                          borderColor: opt.activeColor,
+                          backgroundColor: COLORS.dangerSoft,
+                          borderColor: COLORS.danger,
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.hwPillText,
-                          active && { color: opt.activeColor, fontWeight: '800' },
+                          styles.presetLabel,
+                          active && { color: COLORS.danger, fontWeight: '800' },
                         ]}
                       >
-                        {opt.label}
+                        {p.label}
                       </Text>
+                      <Text style={styles.presetSub}>{p.mg} mg</Text>
                     </TouchableOpacity>
                   );
                 })}
               </View>
-            </View>
 
-            <View style={styles.hwRow}>
-              <View style={styles.hwBadge}>
-                <Text style={styles.hwBadgeText}>B2</Text>
+              <View style={styles.fineRow}>
+                <TouchableOpacity
+                  onPress={() =>
+                    onChangeSensitivity(Math.max(60, settings.motionSensitivityMg - 20))
+                  }
+                  style={styles.fineBtn}
+                >
+                  <Ionicons name="remove" size={16} color={COLORS.text} />
+                  <Text style={styles.fineBtnText}>Empfindlicher</Text>
+                </TouchableOpacity>
+                <Text style={[styles.fineVal, { color: COLORS.danger }]}>
+                  {settings.motionSensitivityMg} mg
+                </Text>
+                <TouchableOpacity
+                  onPress={() =>
+                    onChangeSensitivity(Math.min(1800, settings.motionSensitivityMg + 20))
+                  }
+                  style={styles.fineBtn}
+                >
+                  <Text style={styles.fineBtnText}>Gröber</Text>
+                  <Ionicons name="add" size={16} color={COLORS.text} />
+                </TouchableOpacity>
               </View>
-              <View style={styles.hwPills}>
-                {BUTTON_ALARM_OPTIONS.map((opt) => {
-                  const active = (settings.button2AlarmAction ?? 'disarm') === opt.key;
+            </View>
+          )}
+
+          {/* SEGMENT 2: NOISE */}
+          {controlTab === 'noise' && (
+            <View style={styles.segmentBody}>
+              <View style={styles.switchHeaderRow}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.inlineLabel}>Geräusch-Alarm (AKU340)</Text>
+                  <Text style={styles.inlineHint}>
+                    {settings.noiseAlarmEnabled
+                      ? `Aktiv • meldet ab ${noiseThreshold} mV (iPhone & WLAN)`
+                      : 'Aktuell deaktiviert'}
+                  </Text>
+                </View>
+                <Switch
+                  value={Boolean(settings.noiseAlarmEnabled)}
+                  onValueChange={onToggleNoiseAlarm}
+                  trackColor={{ false: COLORS.border, true: COLORS.purple }}
+                />
+              </View>
+
+              <Text style={styles.subLabel}>Lautstärke-Schwelle</Text>
+              <View style={styles.presetRow}>
+                {NOISE_PRESETS.map((p) => {
+                  const active = noiseThreshold === p.mv;
                   return (
                     <TouchableOpacity
-                      key={`b2-${opt.key}`}
-                      onPress={() => onChangeButtonAlarmAction(2, opt.key)}
+                      key={p.label}
+                      onPress={() => onChangeNoiseThreshold(p.mv)}
                       style={[
-                        styles.hwPill,
+                        styles.presetBtn,
                         active && {
-                          backgroundColor: `${opt.activeColor}26`,
-                          borderColor: opt.activeColor,
+                          backgroundColor: COLORS.purpleSoft,
+                          borderColor: COLORS.purple,
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.hwPillText,
-                          active && { color: opt.activeColor, fontWeight: '800' },
+                          styles.presetLabel,
+                          active && { color: COLORS.purple, fontWeight: '800' },
                         ]}
                       >
-                        {opt.label}
+                        {p.label}
+                      </Text>
+                      <Text style={styles.presetSub}>{p.mv} mV</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.fineRow}>
+                <TouchableOpacity
+                  onPress={() => onChangeNoiseThreshold(Math.max(40, noiseThreshold - 20))}
+                  style={styles.fineBtn}
+                >
+                  <Ionicons name="remove" size={16} color={COLORS.text} />
+                  <Text style={styles.fineBtnText}>Leiser</Text>
+                </TouchableOpacity>
+                <Text style={[styles.fineVal, { color: COLORS.purple }]}>
+                  {noiseThreshold} mV
+                </Text>
+                <TouchableOpacity
+                  onPress={() => onChangeNoiseThreshold(Math.min(600, noiseThreshold + 20))}
+                  style={styles.fineBtn}
+                >
+                  <Text style={styles.fineBtnText}>Lauter</Text>
+                  <Ionicons name="add" size={16} color={COLORS.text} />
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          {/* SEGMENT 3: LIGHT ON / OFF */}
+          {controlTab === 'light' && (
+            <View style={styles.segmentBody}>
+              <View style={styles.switchHeaderRow}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.inlineLabel}>Licht-Alarm (MAX44009)</Text>
+                  <Text style={styles.inlineHint}>
+                    {settings.lightAlarmEnabled
+                      ? `Aktiv • meldet Lichtwechsel bei ${lightThreshold} lx`
+                      : 'Aktuell deaktiviert'}
+                  </Text>
+                </View>
+                <Switch
+                  value={Boolean(settings.lightAlarmEnabled)}
+                  onValueChange={onToggleLightAlarm}
+                  trackColor={{ false: COLORS.border, true: COLORS.warning }}
+                />
+              </View>
+
+              <Text style={styles.subLabel}>Auslösen bei</Text>
+              <View style={styles.presetRow}>
+                {LIGHT_MODES.map((m) => {
+                  const active = lightMode === m.key;
+                  return (
+                    <TouchableOpacity
+                      key={m.key}
+                      onPress={() => onChangeLightMode(m.key)}
+                      style={[
+                        styles.presetBtn,
+                        active && {
+                          backgroundColor: COLORS.warningSoft,
+                          borderColor: COLORS.warning,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetLabel,
+                          active && { color: COLORS.warning, fontWeight: '800' },
+                        ]}
+                      >
+                        {m.label}
                       </Text>
                     </TouchableOpacity>
                   );
                 })}
               </View>
-            </View>
 
-            <Text style={styles.hwHint}>
-              Kurz drücken am XDK steuert den Alarm direkt (auch ohne iPhone-Verbindung).
-            </Text>
-          </View>
+              <Text style={styles.subLabel}>Helligkeits-Grenze</Text>
+              <View style={styles.presetRow}>
+                {LIGHT_PRESETS.map((p) => {
+                  const active = lightThreshold === p.lux;
+                  return (
+                    <TouchableOpacity
+                      key={p.label}
+                      onPress={() => onChangeLightThreshold(p.lux)}
+                      style={[
+                        styles.presetBtn,
+                        active && {
+                          backgroundColor: COLORS.warningSoft,
+                          borderColor: COLORS.warning,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetLabel,
+                          active && { color: COLORS.warning, fontWeight: '800' },
+                        ]}
+                      >
+                        {p.label}
+                      </Text>
+                      <Text style={styles.presetSub}>{p.lux} lx</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.fineRow}>
+                <TouchableOpacity
+                  onPress={() => onChangeLightThreshold(Math.max(10, lightThreshold - 10))}
+                  style={styles.fineBtn}
+                >
+                  <Ionicons name="remove" size={16} color={COLORS.text} />
+                  <Text style={styles.fineBtnText}>Dunkler</Text>
+                </TouchableOpacity>
+                <Text style={[styles.fineVal, { color: COLORS.warning }]}>
+                  {lightThreshold} lx
+                </Text>
+                <TouchableOpacity
+                  onPress={() => onChangeLightThreshold(Math.min(2000, lightThreshold + 10))}
+                  style={styles.fineBtn}
+                >
+                  <Text style={styles.fineBtnText}>Heller</Text>
+                  <Ionicons name="add" size={16} color={COLORS.text} />
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          {/* SEGMENT 4: HARDWARE BUTTONS (SHORT / DOUBLE / LONG) */}
+          {controlTab === 'buttons' && (
+            <View style={styles.segmentBody}>
+              <Text style={styles.hwIntro}>
+                Tippe auf eine Geste, um die Aktion direkt am XDK (auch ohne iPhone) festzulegen:
+              </Text>
+              {GESTURE_GROUPS.map((group) => (
+                <View key={group.badge} style={styles.hwGroup}>
+                  <View style={styles.hwGroupHeader}>
+                    <View style={styles.hwBadge}>
+                      <Text style={styles.hwBadgeText}>{group.badge}</Text>
+                    </View>
+                    <Text style={styles.hwGroupTitle}>{group.title}</Text>
+                  </View>
+                  {group.rows.map((row) => {
+                    const current = settings[row.key] as HardwareButtonAlarmAction | undefined;
+                    const meta = getActionMeta(current);
+                    return (
+                      <TouchableOpacity
+                        key={row.key}
+                        onPress={() =>
+                          setPickingGesture({
+                            key: row.key,
+                            title: `${group.title} • ${row.label}`,
+                          })
+                        }
+                        style={styles.gestureRow}
+                      >
+                        <View>
+                          <Text style={styles.gestureLabel}>{row.label}</Text>
+                          <Text style={styles.gestureHint}>{row.hint}</Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.gestureValuePill,
+                            {
+                              backgroundColor: `${meta.color}22`,
+                              borderColor: `${meta.color}66`,
+                            },
+                          ]}
+                        >
+                          <Ionicons name={meta.icon} size={13} color={meta.color} />
+                          <Text style={[styles.gestureValueText, { color: meta.color }]}>
+                            {meta.shortLabel}
+                          </Text>
+                          <Ionicons name="chevron-down" size={13} color={meta.color} />
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              ))}
+            </View>
+          )}
         </View>
 
         {/* Live Sensor Dashboard */}
@@ -411,13 +749,14 @@ export function SensorsScreen({
                 style={[
                   styles.barFill,
                   {
-                    width: `${lux != null ? clampPct(lux, 0, 1000) : 0}%`,
-                    backgroundColor: COLORS.warning,
+                    width: `${lux != null ? clampPct(lux, 0, Math.max(400, lightThreshold * 2)) : 0}%`,
+                    backgroundColor:
+                      lux != null && lux >= lightThreshold ? COLORS.warning : COLORS.textMuted,
                   },
                 ]}
               />
             </View>
-            <Text style={styles.tileMeta}>MAX44009 Lux</Text>
+            <Text style={styles.tileMeta}>Grenze {lightThreshold} lx</Text>
           </View>
 
           {/* Motion / Acceleration */}
@@ -443,13 +782,13 @@ export function SensorsScreen({
                 ]}
               />
             </View>
-            <Text style={styles.tileMeta}>BMA280 (Schwelle {settings.motionSensitivityMg})</Text>
+            <Text style={styles.tileMeta}>Schwelle {settings.motionSensitivityMg} mg</Text>
           </View>
 
           {/* Noise / Microphone */}
           <View style={styles.tile}>
             <View style={styles.tileHeader}>
-              <Ionicons name="mic" size={19} color={COLORS.primary} />
+              <Ionicons name="mic" size={19} color={COLORS.purple} />
               <Text style={styles.tileName}>Geräusch</Text>
             </View>
             <Text style={styles.tileVal}>
@@ -460,13 +799,14 @@ export function SensorsScreen({
                 style={[
                   styles.barFill,
                   {
-                    width: `${noise != null ? clampPct(noise, 0, 300) : 0}%`,
-                    backgroundColor: COLORS.primary,
+                    width: `${noise != null ? clampPct(noise, 0, Math.max(300, noiseThreshold * 2)) : 0}%`,
+                    backgroundColor:
+                      noise != null && noise >= noiseThreshold ? COLORS.purple : COLORS.primary,
                   },
                 ]}
               />
             </View>
-            <Text style={styles.tileMeta}>AKU340 Mikrofon</Text>
+            <Text style={styles.tileMeta}>Schwelle {noiseThreshold} mV</Text>
           </View>
 
           {/* WLAN Push Info */}
@@ -484,6 +824,57 @@ export function SensorsScreen({
           </View>
         </View>
       </ScrollView>
+
+      {/* Action Picker Modal for Button Gestures */}
+      <Modal
+        visible={Boolean(pickingGesture)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPickingGesture(null)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setPickingGesture(null)}
+        >
+          <View style={styles.modalSheet} onStartShouldSetResponder={() => true}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>{pickingGesture?.title}</Text>
+              <TouchableOpacity onPress={() => setPickingGesture(null)}>
+                <Ionicons name="close" size={22} color={COLORS.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            {ACTION_META.map((opt) => {
+              const current = pickingGesture
+                ? (settings[pickingGesture.key] as HardwareButtonAlarmAction | undefined)
+                : undefined;
+              const selected = current === opt.key;
+              return (
+                <TouchableOpacity
+                  key={opt.key}
+                  onPress={() => {
+                    if (pickingGesture) {
+                      onChangeButtonGestureAction(pickingGesture.key, opt.key);
+                    }
+                    setPickingGesture(null);
+                  }}
+                  style={[
+                    styles.modalOption,
+                    selected && {
+                      backgroundColor: `${opt.color}22`,
+                      borderColor: opt.color,
+                    },
+                  ]}
+                >
+                  <Ionicons name={opt.icon} size={18} color={opt.color} />
+                  <Text style={styles.modalOptionText}>{opt.label}</Text>
+                  {selected && <Ionicons name="checkmark" size={18} color={opt.color} />}
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </View>
   );
 }
@@ -495,23 +886,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    backgroundColor: '#7F1D1D',
     borderRadius: 16,
     padding: 14,
     borderWidth: 1,
-    borderColor: COLORS.danger,
     marginBottom: 14,
   },
   alertIconWrap: {
     width: 38,
     height: 38,
     borderRadius: 12,
-    backgroundColor: COLORS.danger,
     alignItems: 'center',
     justifyContent: 'center',
   },
   alertTitle: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
-  alertSub: { color: '#FECACA', fontSize: 12, marginTop: 2 },
+  alertSub: { color: '#E2E8F0', fontSize: 12, marginTop: 2 },
   alertDismiss: {
     backgroundColor: 'rgba(255,255,255,0.18)',
     paddingHorizontal: 12,
@@ -527,37 +915,63 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     marginBottom: 18,
   },
-  cardHeader: {
+  cardTopHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 12,
   },
-  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  iconCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
+  notifyPill: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 2,
+    backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 12,
+    paddingLeft: 8,
+    paddingRight: 2,
+    borderWidth: 1,
+    borderColor: COLORS.border,
   },
   cardTitle: { color: COLORS.text, fontSize: 17, fontWeight: '700' },
   cardSub: { color: COLORS.textSecondary, fontSize: 12, marginTop: 2 },
-  inlineSwitchRow: {
+  segmentBar: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 12,
+    padding: 4,
+    gap: 4,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  segmentBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: 9,
   },
-  inlineLabel: { color: COLORS.text, fontSize: 14, fontWeight: '600' },
+  segmentBtnActive: {
+    backgroundColor: COLORS.surfaceElevated,
+  },
+  segDot: { width: 6, height: 6, borderRadius: 3 },
+  segmentText: { color: COLORS.textMuted, fontSize: 12, fontWeight: '700' },
+  segmentTextActive: { color: COLORS.text, fontWeight: '800' },
+  segmentBody: { marginTop: 14 },
+  switchHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  inlineLabel: { color: COLORS.text, fontSize: 14, fontWeight: '700' },
   inlineHint: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
   subLabel: {
     color: COLORS.textSecondary,
     fontSize: 11,
     fontWeight: '700',
     textTransform: 'uppercase',
-    marginTop: 10,
+    marginTop: 8,
     marginBottom: 8,
   },
   presetRow: { flexDirection: 'row', gap: 7 },
@@ -592,42 +1006,53 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
   },
   fineBtnText: { color: COLORS.textSecondary, fontSize: 11, fontWeight: '700' },
-  fineVal: { color: COLORS.primary, fontSize: 13, fontWeight: '800', minWidth: 64, textAlign: 'center' },
-  hwSection: {
-    marginTop: 14,
-    paddingTop: 10,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
+  fineVal: { fontSize: 13, fontWeight: '800', minWidth: 66, textAlign: 'center' },
+  hwIntro: { color: COLORS.textMuted, fontSize: 12, marginBottom: 10, lineHeight: 17 },
+  hwGroup: {
+    backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 10,
   },
-  hwRow: {
+  hwGroupHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     marginBottom: 8,
   },
   hwBadge: {
-    width: 34,
-    height: 30,
-    borderRadius: 8,
-    backgroundColor: COLORS.surfaceAlt,
+    backgroundColor: COLORS.primarySoft,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: 'center',
-    justifyContent: 'center',
+    borderColor: COLORS.primary,
   },
-  hwBadgeText: { color: COLORS.text, fontSize: 12, fontWeight: '800' },
-  hwPills: { flex: 1, flexDirection: 'row', gap: 6 },
-  hwPill: {
-    flex: 1,
+  hwBadgeText: { color: COLORS.primary, fontSize: 11, fontWeight: '800' },
+  hwGroupTitle: { color: COLORS.text, fontSize: 14, fontWeight: '700' },
+  gestureRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  gestureLabel: { color: COLORS.text, fontSize: 13, fontWeight: '600' },
+  gestureHint: { color: COLORS.textMuted, fontSize: 10, marginTop: 1 },
+  gestureValuePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 9,
-    backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: 'center',
   },
-  hwPillText: { color: COLORS.textSecondary, fontSize: 11, fontWeight: '700' },
-  hwHint: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
+  gestureValueText: { fontSize: 12, fontWeight: '700' },
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -691,4 +1116,37 @@ const styles = StyleSheet.create({
   tileValSmall: { color: COLORS.success, fontSize: 17, fontWeight: '800', marginTop: 2 },
   tileMeta: { color: COLORS.textMuted, fontSize: 10, marginTop: 2 },
   tileTopic: { color: COLORS.textSecondary, fontSize: 11, lineHeight: 15 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    justifyContent: 'flex-end',
+    padding: 14,
+  },
+  modalSheet: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 20,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    gap: 8,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  modalTitle: { color: COLORS.text, fontSize: 16, fontWeight: '800' },
+  modalOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: COLORS.surfaceAlt,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  modalOptionText: { flex: 1, color: COLORS.text, fontSize: 14, fontWeight: '600' },
 });

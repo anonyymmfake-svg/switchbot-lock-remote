@@ -86,6 +86,15 @@ export const XDK_EVENTS: XdkEventMeta[] = [
     defaultColor: '#3B82F6',
   },
   {
+    code: 'B1D',
+    title: 'Button 1 (2× Druck)',
+    shortLabel: 'Btn 1 (2×)',
+    sensorName: 'XDK Taster 1 (Doppelklick)',
+    category: 'button',
+    defaultIcon: 'radio-button-on',
+    defaultColor: '#38BDF8',
+  },
+  {
     code: 'B1L',
     title: 'Button 1 (Lang)',
     shortLabel: 'Btn 1 Lang',
@@ -102,6 +111,15 @@ export const XDK_EVENTS: XdkEventMeta[] = [
     category: 'button',
     defaultIcon: 'bulb',
     defaultColor: '#22C55E',
+  },
+  {
+    code: 'B2D',
+    title: 'Button 2 (2× Druck)',
+    shortLabel: 'Btn 2 (2×)',
+    sensorName: 'XDK Taster 2 (Doppelklick)',
+    category: 'button',
+    defaultIcon: 'bulb',
+    defaultColor: '#34D399',
   },
   {
     code: 'B2L',

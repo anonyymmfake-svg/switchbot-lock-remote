@@ -1,8 +1,10 @@
 import { BleManager, Characteristic, Device, Subscription } from 'react-native-ble-plx';
 import { Platform } from 'react-native';
 import {
+  AppSettings,
   BleDiscoveredDevice,
   HardwareButtonAlarmAction,
+  LightAlarmMode,
   SensorTelemetry,
   XdkEventCode,
 } from '../types';
@@ -19,8 +21,10 @@ export const XDK_BLE_RX_CHAR_UUID = '0c68d100-266f-11e6-b388-0002a5d5c51b'; // W
 const VALID_EVENTS = new Set<XdkEventCode>([
   'MOV',
   'B1S',
+  'B1D',
   'B1L',
   'B2S',
+  'B2D',
   'B2L',
   'SHK',
   'TAP',
@@ -35,7 +39,13 @@ export type ParsedXdkPacket =
   | { kind: 'event'; code: XdkEventCode; raw: string }
   | { kind: 'telemetry'; patch: Partial<SensorTelemetry>; raw: string }
   | { kind: 'battery'; batteryPct: number; raw: string }
-  | { kind: 'alarmState'; armed: boolean; raw: string }
+  | {
+      kind: 'alarmState';
+      motionArmed: boolean;
+      noiseArmed?: boolean;
+      lightArmed?: boolean;
+      raw: string;
+    }
   | { kind: 'unknown'; raw: string };
 
 const BUTTON_ACTION_TO_CODE: Record<HardwareButtonAlarmAction, number> = {
@@ -43,13 +53,35 @@ const BUTTON_ACTION_TO_CODE: Record<HardwareButtonAlarmAction, number> = {
   arm: 1,
   disarm: 2,
   toggle: 3,
+  toggle_noise: 4,
+  toggle_light: 5,
+  arm_all: 6,
+  disarm_all: 7,
 };
 
-export function encodeButtonAlarmCommand(
-  b1: HardwareButtonAlarmAction,
-  b2: HardwareButtonAlarmAction
+export function encodeButtonAlarmCommand(s: AppSettings): string {
+  const c = (a: HardwareButtonAlarmAction | undefined, fallback: HardwareButtonAlarmAction) =>
+    BUTTON_ACTION_TO_CODE[a ?? fallback] ?? 0;
+  return `K:${c(s.button1ShortAction, 'arm')},${c(s.button1DoubleAction, 'toggle_noise')},${c(
+    s.button1LongAction,
+    'arm_all'
+  )},${c(s.button2ShortAction, 'disarm')},${c(s.button2DoubleAction, 'toggle_light')},${c(
+    s.button2LongAction,
+    'disarm_all'
+  )}`;
+}
+
+export function encodeNoiseAlarmCommand(enabled: boolean, thresholdMv: number): string {
+  return `N:${enabled ? 1 : 0},${Math.round(thresholdMv)}`;
+}
+
+export function encodeLightAlarmCommand(
+  enabled: boolean,
+  mode: LightAlarmMode,
+  thresholdLux: number
 ): string {
-  return `K:${BUTTON_ACTION_TO_CODE[b1] ?? 1},${BUTTON_ACTION_TO_CODE[b2] ?? 2}`;
+  const modeCode = !enabled ? 0 : mode === 'on' ? 1 : mode === 'off' ? 2 : 3;
+  return `C:${modeCode},${Math.round(thresholdLux)}`;
 }
 
 /**
@@ -113,11 +145,16 @@ export function parseXdkPacket(rawInput: string): ParsedXdkPacket {
   }
 
   if (raw.startsWith('A:')) {
-    const flag = raw.slice(2).trim();
-    if (flag === '1' || flag === '0') {
+    const parts = raw.slice(2).trim().split(',');
+    const m = parts[0]?.trim();
+    if (m === '1' || m === '0') {
+      const n = parts[1]?.trim();
+      const l = parts[2]?.trim();
       return {
         kind: 'alarmState',
-        armed: flag === '1',
+        motionArmed: m === '1',
+        noiseArmed: n === '1' ? true : n === '0' ? false : undefined,
+        lightArmed: l === '1' ? true : l === '0' ? false : undefined,
         raw,
       };
     }

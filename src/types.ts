@@ -7,8 +7,10 @@ export type TabKey = 'live' | 'remote' | 'connect' | 'log' | 'setup';
 export type XdkEventCode =
   | 'MOV' // Bewegung erkannt (Bewegungsalarm)
   | 'B1S' // Button 1 Kurz
+  | 'B1D' // Button 1 Doppelklick (2x)
   | 'B1L' // Button 1 Lang
   | 'B2S' // Button 2 Kurz
+  | 'B2D' // Button 2 Doppelklick (2x)
   | 'B2L' // Button 2 Lang
   | 'SHK' // Schütteln (BMA280)
   | 'TAP' // Klopfen / Tap (BMA280)
@@ -24,7 +26,25 @@ export type RuleActionMode = 'shortcut' | 'webhook' | 'both';
 
 export type WebhookMethod = 'GET' | 'POST';
 
-export type HardwareButtonAlarmAction = 'arm' | 'disarm' | 'toggle' | 'none';
+export type HardwareButtonAlarmAction =
+  | 'none'
+  | 'arm'
+  | 'disarm'
+  | 'toggle'
+  | 'toggle_noise'
+  | 'toggle_light'
+  | 'arm_all'
+  | 'disarm_all';
+
+export type LightAlarmMode = 'both' | 'on' | 'off';
+
+export type ButtonGestureKey =
+  | 'button1ShortAction'
+  | 'button1DoubleAction'
+  | 'button1LongAction'
+  | 'button2ShortAction'
+  | 'button2DoubleAction'
+  | 'button2LongAction';
 
 export interface ShortcutRule {
   id: string;
@@ -95,10 +115,19 @@ export interface AppSettings {
   shortcutsFeatureEnabled: boolean; // Default false: hides & disables Shortcuts tab
   globalShortcutEnabled: boolean;
   motionAlarmEnabled: boolean; // Armed on XDK (M:1 / M:0)
-  motionNotifyOnPhone: boolean; // Send iPhone push notification on E:MOV
-  motionSensitivityMg: number; // 80..1500 mg (lower = more sensitive)
-  button1AlarmAction: HardwareButtonAlarmAction; // XDK Button 1 short press
-  button2AlarmAction: HardwareButtonAlarmAction; // XDK Button 2 short press
+  motionNotifyOnPhone: boolean; // Send iPhone push notification on alarms
+  motionSensitivityMg: number; // 60..1800 mg (lower = more sensitive)
+  noiseAlarmEnabled: boolean; // Loud noise alert (AKU340)
+  noiseThresholdMv: number; // 40..600 mV
+  lightAlarmEnabled: boolean; // Light ON/OFF alert (MAX44009)
+  lightAlarmMode: LightAlarmMode; // 'both' | 'on' | 'off'
+  lightThresholdLux: number; // 10..2000 lx
+  button1ShortAction: HardwareButtonAlarmAction;
+  button1DoubleAction: HardwareButtonAlarmAction;
+  button1LongAction: HardwareButtonAlarmAction;
+  button2ShortAction: HardwareButtonAlarmAction;
+  button2DoubleAction: HardwareButtonAlarmAction;
+  button2LongAction: HardwareButtonAlarmAction;
   ntfyTopic: string;
 }
 

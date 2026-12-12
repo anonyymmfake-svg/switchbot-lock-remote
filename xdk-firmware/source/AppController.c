@@ -5,18 +5,6 @@
  *   Service UUID : b9e875c0-1cfa-11e6-b797-0002a5d5c51b
  *   TX Notify    : 1ed9e2c0-266f-11e6-850b-0002a5d5c51b  (XDK -> iPhone)
  *   RX Write     : 0c68d100-266f-11e6-b388-0002a5d5c51b  (iPhone -> XDK)
- *
- * Outgoing ASCII packets (<= 20 bytes for BLE 4.0 MTU):
- *   E:B1S / E:B1L   Button 1 short / long press
- *   E:B2S / E:B2L   Button 2 short / long press
- *   E:SHK / E:TAP   Shake / Tap (BMA280 accelerometer)
- *   E:CLP           Clap / loud sound (AKU340 microphone)
- *   T:<t>,<h>,<l>   Temperature C, Humidity %, Light Lux
- *
- * Incoming ASCII commands from iPhone:
- *   L:OK            Short confirmation blink (Yellow + Orange)
- *   L:R1 / L:O1 / L:Y1 / L:OFF
- *   PING            Immediately send fresh sensor telemetry
  */
 
 #include "XdkAppInfo.h"
@@ -34,6 +22,7 @@
 #include "BCDS_Assert.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "queue.h"
 
 #include "XDK_BLE.h"
 #include "XDK_Button.h"
@@ -42,9 +31,16 @@
 #include "XDK_NoiseSensor.h"
 
 #define BLE_SEND_TIMEOUT_MS   1000U
+#define TX_QUEUE_LEN          16U
+#define TX_MSG_MAX_LEN        21U
+
+typedef struct {
+    char text[TX_MSG_MAX_LEN];
+} BleTxMsg_T;
 
 static CmdProcessor_T *AppCmdProcessor = NULL;
 static xTaskHandle AppTaskHandle = NULL;
+static QueueHandle_t BleTxQueue = NULL;
 
 static TickType_t Button1PressedAt = 0;
 static TickType_t Button2PressedAt = 0;
@@ -52,11 +48,29 @@ static TickType_t LastMotionEventAt = 0;
 static TickType_t LastClapEventAt = 0;
 
 static volatile bool SendTelemetryNow = false;
+static volatile bool BlinkOkPending = false;
 
-static void SendBlePacket(const char *msg)
+static void EnqueueBlePacket(const char *msg)
 {
-    if (!BLE_IsConnected() || msg == NULL)
+    if (BleTxQueue == NULL || msg == NULL)
     {
+        return;
+    }
+    BleTxMsg_T item;
+    memset(&item, 0, sizeof(item));
+    strncpy(item.text, msg, TX_MSG_MAX_LEN - 1);
+    (void)xQueueSend(BleTxQueue, &item, 0);
+}
+
+static void SendBlePacketNow(const char *msg)
+{
+    if (msg == NULL)
+    {
+        return;
+    }
+    if (!BLE_IsConnected())
+    {
+        printf("BLE TX skipped (not connected): %s\r\n", msg);
         return;
     }
 
@@ -67,17 +81,14 @@ static void SendBlePacket(const char *msg)
     }
 
     Retcode_T rc = BLE_SendData((uint8_t *)msg, (uint8_t)len, NULL, BLE_SEND_TIMEOUT_MS);
-    if (rc != RETCODE_OK)
+    if (rc == RETCODE_OK)
     {
-        printf("BLE_SendData failed for '%s': 0x%08X\r\n", msg, (unsigned int)rc);
+        printf("BLE TX OK: %s\r\n", msg);
     }
-}
-
-static void BlinkLedFeedback(LED_T led, uint32_t durationMs)
-{
-    (void)LED_On(led);
-    vTaskDelay(pdMS_TO_TICKS(durationMs));
-    (void)LED_Off(led);
+    else
+    {
+        printf("BLE TX FAIL '%s': 0x%08X\r\n", msg, (unsigned int)rc);
+    }
 }
 
 static void HandleIncomingBleCommand(uint8_t *rxBuffer, uint8_t rxDataLength, void *param)
@@ -95,13 +106,10 @@ static void HandleIncomingBleCommand(uint8_t *rxBuffer, uint8_t rxDataLength, vo
 
     printf("BLE RX: %s\r\n", cmd);
 
+    /* Never call vTaskDelay inside BLE RX callback! */
     if (strncmp(cmd, "L:OK", 4) == 0)
     {
-        (void)LED_On(LED_INBUILT_YELLOW);
-        (void)LED_On(LED_INBUILT_ORANGE);
-        vTaskDelay(pdMS_TO_TICKS(180));
-        (void)LED_Off(LED_INBUILT_YELLOW);
-        (void)LED_Off(LED_INBUILT_ORANGE);
+        BlinkOkPending = true;
     }
     else if (strncmp(cmd, "L:R1", 4) == 0)
     {
@@ -133,18 +141,20 @@ static void Button1Callback(ButtonEvent_T buttonEvent)
     {
         Button1PressedAt = xTaskGetTickCount();
         (void)LED_On(LED_INBUILT_ORANGE);
+        printf("BTN1 PRESSED\r\n");
     }
     else if (buttonEvent == BUTTON_EVENT_RELEASED)
     {
         (void)LED_Off(LED_INBUILT_ORANGE);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button1PressedAt) * portTICK_PERIOD_MS);
+        printf("BTN1 RELEASED (%lu ms)\r\n", (unsigned long)heldMs);
         if (heldMs >= BUTTON_LONG_PRESS_MS)
         {
-            SendBlePacket("E:B1L");
+            EnqueueBlePacket("E:B1L");
         }
         else
         {
-            SendBlePacket("E:B1S");
+            EnqueueBlePacket("E:B1S");
         }
     }
 }
@@ -155,18 +165,20 @@ static void Button2Callback(ButtonEvent_T buttonEvent)
     {
         Button2PressedAt = xTaskGetTickCount();
         (void)LED_On(LED_INBUILT_YELLOW);
+        printf("BTN2 PRESSED\r\n");
     }
     else if (buttonEvent == BUTTON_EVENT_RELEASED)
     {
         (void)LED_Off(LED_INBUILT_YELLOW);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button2PressedAt) * portTICK_PERIOD_MS);
+        printf("BTN2 RELEASED (%lu ms)\r\n", (unsigned long)heldMs);
         if (heldMs >= BUTTON_LONG_PRESS_MS)
         {
-            SendBlePacket("E:B2L");
+            EnqueueBlePacket("E:B2L");
         }
         else
         {
-            SendBlePacket("E:B2S");
+            EnqueueBlePacket("E:B2S");
         }
     }
 }
@@ -178,9 +190,9 @@ static BLE_Setup_T BleSetupInfo = {
     .Service = BLE_BCDS_BIDIRECTIONAL_SERVICE,
     .IsDeviceCharacteristicEnabled = false,
     .CharacteristicValue = {
-        .ModelNumber = "XDK110",
-        .Manufacturer = "Bosch",
-        .SoftwareRevision = "2.0.0",
+        .ModelNumber = (uint8_t *)"XDK110",
+        .Manufacturer = (uint8_t *)"Bosch",
+        .SoftwareRevision = (uint8_t *)"2.0.1",
     },
     .DataRxCB = HandleIncomingBleCommand,
     .CustomServiceRegistryCB = NULL,
@@ -229,16 +241,36 @@ static void AppControllerFire(void *pvParameters)
 
     int32_t prevMag = 1000;
     uint32_t elapsedTelemetryMs = TELEMETRY_INTERVAL_MS;
+    BleTxMsg_T txMsg;
+
+    printf("XDK Shortcut Remote Task started\r\n");
 
     for (;;)
     {
+        /* 0) Handle deferred LED OK blink safely in task context */
+        if (BlinkOkPending)
+        {
+            BlinkOkPending = false;
+            (void)LED_On(LED_INBUILT_YELLOW);
+            (void)LED_On(LED_INBUILT_ORANGE);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            (void)LED_Off(LED_INBUILT_YELLOW);
+            (void)LED_Off(LED_INBUILT_ORANGE);
+        }
+
+        /* 1) Drain queued button / event packets first */
+        while (xQueueReceive(BleTxQueue, &txMsg, 0) == pdTRUE)
+        {
+            SendBlePacketNow(txMsg.text);
+        }
+
         TickType_t now = xTaskGetTickCount();
         Sensor_Value_T sensorValue;
         memset(&sensorValue, 0, sizeof(sensorValue));
 
         if (Sensor_GetData(&sensorValue) == RETCODE_OK)
         {
-            /* 1) Shake / Tap detection from BMA280 (milli-g) */
+            /* 2) Shake / Tap detection from BMA280 (milli-g) */
             double ax = (double)sensorValue.Accel.X;
             double ay = (double)sensorValue.Accel.Y;
             double az = (double)sensorValue.Accel.Z;
@@ -252,18 +284,16 @@ static void AppControllerFire(void *pvParameters)
                 if (delta >= SHAKE_DELTA_MG_THRESHOLD)
                 {
                     LastMotionEventAt = now;
-                    SendBlePacket("E:SHK");
-                    BlinkLedFeedback(LED_INBUILT_RED, 120);
+                    SendBlePacketNow("E:SHK");
                 }
                 else if (delta >= TAP_DELTA_MG_THRESHOLD)
                 {
                     LastMotionEventAt = now;
-                    SendBlePacket("E:TAP");
-                    BlinkLedFeedback(LED_INBUILT_ORANGE, 90);
+                    SendBlePacketNow("E:TAP");
                 }
             }
 
-            /* 2) Periodic telemetry (Temp C, Humidity %, Light Lux) */
+            /* 3) Periodic telemetry (Temp C, Humidity %, Light Lux) */
             elapsedTelemetryMs += MOTION_POLL_INTERVAL_MS;
             if (SendTelemetryNow || elapsedTelemetryMs >= TELEMETRY_INTERVAL_MS)
             {
@@ -276,20 +306,19 @@ static void AppControllerFire(void *pvParameters)
 
                 char payload[24];
                 snprintf(payload, sizeof(payload), "T:%.1f,%d,%d", tempC, humPct, lux);
-                SendBlePacket(payload);
+                SendBlePacketNow(payload);
             }
         }
 
-        /* 3) Clap / Loud sound detection from AKU340 NoiseSensor */
+        /* 4) Clap / Loud sound detection from AKU340 NoiseSensor */
         float rmsVolt = 0.0f;
-        if (NoiseSensor_ReadRmsValue(&rmsVolt, 20U) == RETCODE_OK)
+        if (NoiseSensor_ReadRmsValue(&rmsVolt, 10U) == RETCODE_OK)
         {
             uint32_t sinceClap = (uint32_t)((now - LastClapEventAt) * portTICK_PERIOD_MS);
             if (rmsVolt >= CLAP_RMS_VOLT_THRESHOLD && sinceClap >= EVENT_COOLDOWN_CLAP_MS)
             {
                 LastClapEventAt = now;
-                SendBlePacket("E:CLP");
-                BlinkLedFeedback(LED_INBUILT_YELLOW, 120);
+                SendBlePacketNow("E:CLP");
             }
         }
 
@@ -322,7 +351,6 @@ static void AppControllerEnable(void *param1, uint32_t param2)
 
     if (rc == RETCODE_OK)
     {
-        /* Startup blink: Orange -> Yellow */
         (void)LED_On(LED_INBUILT_ORANGE);
         vTaskDelay(pdMS_TO_TICKS(150));
         (void)LED_Off(LED_INBUILT_ORANGE);
@@ -348,10 +376,15 @@ static void AppControllerSetup(void *param1, uint32_t param2)
     BCDS_UNUSED(param1);
     BCDS_UNUSED(param2);
 
+    BleTxQueue = xQueueCreate(TX_QUEUE_LEN, sizeof(BleTxMsg_T));
     ButtonSetup.CmdProcessorHandle = AppCmdProcessor;
     SensorSetup.CmdProcessorHandle = AppCmdProcessor;
 
-    Retcode_T rc = LED_Setup();
+    Retcode_T rc = (BleTxQueue != NULL) ? RETCODE_OK : RETCODE(RETCODE_SEVERITY_ERROR, RETCODE_OUT_OF_RESOURCES);
+    if (rc == RETCODE_OK)
+    {
+        rc = LED_Setup();
+    }
     if (rc == RETCODE_OK)
     {
         rc = Button_Setup(&ButtonSetup);

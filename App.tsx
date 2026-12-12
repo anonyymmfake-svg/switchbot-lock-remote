@@ -253,10 +253,17 @@ function MainApp() {
       setBleError(null);
       setConnectionState('connecting');
       try {
-        const res = await xdkBle.connect(deviceId, handlePacket, () => {
-          setConnectionState('disconnected');
-          appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
-        });
+        const res = await xdkBle.connect(
+          deviceId,
+          handlePacket,
+          () => {
+            setConnectionState('disconnected');
+            appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
+          },
+          (debugMsg, isErr) => {
+            appendLog(isErr ? 'error' : 'ble', isErr ? 'BLE Hinweis' : 'BLE Notify', debugMsg, !isErr);
+          }
+        );
         setConnectedDeviceName(res.name || fallbackName);
         setConnectionState('connected');
         setSettings((prev) => {

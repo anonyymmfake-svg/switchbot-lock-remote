@@ -1,4 +1,4 @@
-import { BleManager, Device, Subscription } from 'react-native-ble-plx';
+import { BleManager, Characteristic, Device, Subscription } from 'react-native-ble-plx';
 import { Platform } from 'react-native';
 import {
   BleDiscoveredDevice,
@@ -84,8 +84,10 @@ export function parseXdkPacket(rawInput: string): ParsedXdkPacket {
 class XdkBleClient {
   private manager: BleManager | null = null;
   private device: Device | null = null;
-  private monitorSub: Subscription | null = null;
+  private monitorSubs: Subscription[] = [];
   private disconnectSub: Subscription | null = null;
+  private activeServiceUuid: string = XDK_BLE_SERVICE_UUID;
+  private activeRxCharUuid: string = XDK_BLE_RX_CHAR_UUID;
 
   private ensureManager(): BleManager {
     if (Platform.OS === 'web') {
@@ -141,7 +143,8 @@ class XdkBleClient {
   public async connect(
     deviceId: string,
     onPacket: (packet: ParsedXdkPacket) => void,
-    onDisconnect: () => void
+    onDisconnect: () => void,
+    onDebug?: (msg: string, isError?: boolean) => void
   ): Promise<{ id: string; name: string }> {
     const mgr = this.ensureManager();
     this.stopScan();
@@ -157,20 +160,67 @@ class XdkBleClient {
       onDisconnect();
     });
 
-    this.monitorSub = connected.monitorCharacteristicForService(
-      XDK_BLE_SERVICE_UUID,
-      XDK_BLE_TX_CHAR_UUID,
-      (error, characteristic) => {
-        if (error || !characteristic?.value) return;
-        const text = decodeBase64(characteristic.value);
-        if (!text) return;
-        // Support multiple newline-separated frames if bundled
-        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-        for (const line of lines) {
-          onPacket(parseXdkPacket(line));
-        }
-      }
+    // Discover the Bidirectional Service and its characteristics dynamically
+    const services = await connected.services();
+    const matchedService =
+      services.find((s) => s.uuid.toLowerCase() === XDK_BLE_SERVICE_UUID.toLowerCase()) ||
+      services.find((s) => s.uuid.toLowerCase().includes('b9e875c0'));
+
+    const serviceUuid = matchedService ? matchedService.uuid : XDK_BLE_SERVICE_UUID;
+    this.activeServiceUuid = serviceUuid;
+
+    let chars: Characteristic[] = [];
+    try {
+      chars = await connected.characteristicsForService(serviceUuid);
+    } catch (err) {
+      onDebug?.(
+        `Characteristics-Abruf fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`,
+        true
+      );
+    }
+
+    const rxChar =
+      chars.find((c) => c.uuid.toLowerCase() === XDK_BLE_RX_CHAR_UUID.toLowerCase()) ||
+      chars.find((c) => c.isWritableWithResponse || c.isWritableWithoutResponse);
+    if (rxChar) {
+      this.activeRxCharUuid = rxChar.uuid;
+    }
+
+    // Monitor all notifiable/indicatable characteristics (including TX 1ed9e2c0)
+    const notifyChars = chars.filter((c) => c.isNotifiable || c.isIndicatable);
+    const txUuids =
+      notifyChars.length > 0
+        ? notifyChars.map((c) => c.uuid)
+        : [XDK_BLE_TX_CHAR_UUID];
+
+    onDebug?.(
+      `BLE Service aktiv (${txUuids.length} Notify-Kanal${txUuids.length === 1 ? '' : 'e'})`,
+      false
     );
+
+    for (const txUuid of txUuids) {
+      const sub = connected.monitorCharacteristicForService(
+        serviceUuid,
+        txUuid,
+        (error, characteristic) => {
+          if (error) {
+            onDebug?.(`BLE Notify Fehler (${txUuid.slice(0, 8)}): ${error.message}`, true);
+            return;
+          }
+          if (!characteristic?.value) return;
+          const text = decodeBase64(characteristic.value);
+          if (!text) return;
+          const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+          for (const line of lines) {
+            onPacket(parseXdkPacket(line));
+          }
+        }
+      );
+      this.monitorSubs.push(sub);
+    }
+
+    // Give iOS CoreBluetooth & XDK EM9301 time to finish CCCD Notify enable before any GATT write
+    await new Promise((resolve) => setTimeout(resolve, 600));
 
     return {
       id: connected.id,
@@ -184,24 +234,26 @@ class XdkBleClient {
     }
     const b64 = encodeBase64(command);
     await this.device.writeCharacteristicWithResponseForService(
-      XDK_BLE_SERVICE_UUID,
-      XDK_BLE_RX_CHAR_UUID,
+      this.activeServiceUuid,
+      this.activeRxCharUuid,
       b64
     );
   }
 
   private cleanupSubscriptions(): void {
-    try {
-      this.monitorSub?.remove();
-    } catch {
-      // ignore
+    for (const sub of this.monitorSubs) {
+      try {
+        sub.remove();
+      } catch {
+        // ignore
+      }
     }
+    this.monitorSubs = [];
     try {
       this.disconnectSub?.remove();
     } catch {
       // ignore
     }
-    this.monitorSub = null;
     this.disconnectSub = null;
   }
 

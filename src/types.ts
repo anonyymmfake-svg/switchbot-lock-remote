@@ -1,119 +1,90 @@
 import { Ionicons } from '@expo/vector-icons';
 
-export type LockCommand = 'unlock' | 'lock' | 'deadbolt';
-
 export type IoniconName = keyof typeof Ionicons.glyphMap;
 
-export type TabKey = 'remote' | 'macros' | 'timer' | 'status' | 'setup';
+export type TabKey = 'remote' | 'sensors' | 'connect' | 'log' | 'setup';
 
-export interface RemoteButton {
+export type XdkEventCode =
+  | 'B1S' // Button 1 Kurz
+  | 'B1L' // Button 1 Lang
+  | 'B2S' // Button 2 Kurz
+  | 'B2L' // Button 2 Lang
+  | 'SHK' // Schütteln (BMA280)
+  | 'TAP' // Klopfen / Tap (BMA280)
+  | 'CLP' // Klatschen / Lautstärke (AKU340)
+  | 'DRK' // Dunkelheit (MAX44009)
+  | 'BRT' // Licht / Hell (MAX44009)
+  | 'TMP' // Temperatur-Schwelle (BME280)
+  | 'HUM'; // Luftfeuchte-Schwelle (BME280)
+
+export type TriggerCategory = 'button' | 'motion' | 'audio' | 'environment';
+
+export interface ShortcutRule {
   id: string;
-  name: string;
-  subtitle: string;
-  command: LockCommand;
+  eventCode: XdkEventCode;
+  label: string;
+  shortcutName: string;
+  inputText: string;
+  enabled: boolean;
+  cooldownSeconds: number;
+  ledAck: boolean;
+  haptic: boolean;
   icon: IoniconName;
   color: string;
-  confirmBeforeSend: boolean;
-  haptic: boolean;
 }
 
-export interface MacroStep {
-  id: string;
-  type: 'command' | 'delay';
-  command?: LockCommand;
-  delaySeconds?: number;
+export interface SensorTelemetry {
+  temperatureC: number | null;
+  humidityPct: number | null;
+  lightLux: number | null;
+  batteryPct: number | null;
+  updatedAt: string | null;
 }
 
-export interface Macro {
-  id: string;
-  name: string;
-  description: string;
-  repeatCount: number; // 1..20
-  steps: MacroStep[];
+export interface SensorThresholds {
+  darkBelowLux: number;
+  brightAboveLux: number;
+  tempAboveC: number;
+  humidityAbovePct: number;
+  evaluateInApp: boolean;
 }
 
-export type ScheduleTarget =
-  | { type: 'command'; command: LockCommand }
-  | { type: 'macro'; macroId: string };
-
-export interface ScheduleItem {
+export interface BleDiscoveredDevice {
   id: string;
   name: string;
-  hour: number; // 0..23
-  minute: number; // 0..59
-  days: number[]; // 0 = Mo, 1 = Di, ..., 6 = So
-  enabled: boolean;
-  target: ScheduleTarget;
-  lastTriggeredKey?: string;
+  rssi: number | null;
+  isXdk: boolean;
 }
 
-export type LogCategory = 'button' | 'macro' | 'timer' | 'error';
+export type BleConnectionState =
+  | 'disconnected'
+  | 'scanning'
+  | 'connecting'
+  | 'connected';
+
+export type LogCategory = 'button' | 'sensor' | 'shortcut' | 'ble' | 'error';
 
 export interface ActivityLogEntry {
   id: string;
-  timestamp: string; // ISO string
+  timestamp: string;
   category: LogCategory;
   title: string;
   detail: string;
   success: boolean;
 }
 
-export interface SwitchBotDevice {
-  deviceId: string;
-  deviceName: string;
-  deviceType: string;
-  enableCloudService?: boolean;
-  hubDeviceId?: string;
-  group?: boolean;
-  master?: boolean;
-}
-
-export interface LockStatus {
-  deviceId: string;
-  deviceType: string;
-  battery: number | null;
-  lockState: string;
-  doorState: string;
-  calibrate: boolean | null;
-  version: string;
-  fetchedAt: string;
-}
-
-export type AutoRefreshInterval = 0 | 15 | 30 | 60;
-
 export interface AppSettings {
   demoMode: boolean;
-  token: string;
-  secret: string;
-  deviceId: string;
-  deviceName: string;
-  autoRefreshSeconds: AutoRefreshInterval;
+  autoReconnect: boolean;
+  lastDeviceId: string;
+  lastDeviceName: string;
+  globalShortcutEnabled: boolean;
 }
 
-export interface LedPulseState {
-  active: boolean;
+export interface LastEventBanner {
+  eventCode: XdkEventCode;
+  label: string;
+  shortcutName: string;
   color: string;
-  label: string;
-  command: LockCommand;
-  startedAt: number;
-  durationMs: number;
-}
-
-export interface MacroRunProgress {
-  macroId: string;
-  macroName: string;
-  currentRepeat: number;
-  totalRepeats: number;
-  currentStepIndex: number;
-  totalSteps: number;
-  statusText: string;
-  progress: number; // 0..1
-}
-
-export interface CountdownState {
-  active: boolean;
-  remainingSeconds: number;
-  totalSeconds: number;
-  target: ScheduleTarget;
-  label: string;
+  triggeredAt: number;
 }

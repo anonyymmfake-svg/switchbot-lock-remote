@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "LockLED Remote",
+    "name": "XDK Shortcut Remote",
     "slug": "switchbot-lock-remote",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -11,9 +11,16 @@
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.pottsau.lockledremote",
+      "bundleIdentifier": "com.pottsau.xdkshortcutremote",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSBluetoothAlwaysUsageDescription": "XDK Shortcut Remote nutzt Bluetooth LE, um sich direkt mit deinem Bosch XDK 110 zu verbinden und iPhone-Kurzbefehle auszulösen.",
+        "UIBackgroundModes": [
+          "bluetooth-central"
+        ],
+        "LSApplicationQueriesSchemes": [
+          "shortcuts"
+        ]
       }
     },
     "android": {
@@ -27,6 +34,18 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": true,
+          "modes": [
+            "central"
+          ],
+          "bluetoothAlwaysPermission": "XDK Shortcut Remote nutzt Bluetooth LE, um sich direkt mit deinem Bosch XDK 110 zu verbinden und iPhone-Kurzbefehle auszulösen."
+        }
+      ]
+    ]
   }
 }

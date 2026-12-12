@@ -1,24 +1,21 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
-  DEFAULT_BUTTONS,
-  DEFAULT_MACROS,
-  DEFAULT_SCHEDULES,
+  DEFAULT_RULES,
   DEFAULT_SETTINGS,
+  DEFAULT_THRESHOLDS,
 } from './defaults';
 import {
   ActivityLogEntry,
   AppSettings,
-  Macro,
-  RemoteButton,
-  ScheduleItem,
+  SensorThresholds,
+  ShortcutRule,
 } from './types';
 
 const KEYS = {
-  SETTINGS: '@lockled/settings_v1',
-  BUTTONS: '@lockled/buttons_v1',
-  MACROS: '@lockled/macros_v1',
-  SCHEDULES: '@lockled/schedules_v1',
-  LOGS: '@lockled/logs_v1',
+  SETTINGS: '@xdkremote/settings_v2',
+  RULES: '@xdkremote/rules_v2',
+  THRESHOLDS: '@xdkremote/thresholds_v2',
+  LOGS: '@xdkremote/logs_v2',
 };
 
 async function readJson<T>(key: string, fallback: T): Promise<T> {
@@ -35,38 +32,34 @@ async function writeJson<T>(key: string, value: T): Promise<void> {
   try {
     await AsyncStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore storage write errors gracefully
+    // ignore storage errors
   }
 }
 
 export async function loadAllData(): Promise<{
   settings: AppSettings;
-  buttons: RemoteButton[];
-  macros: Macro[];
-  schedules: ScheduleItem[];
+  rules: ShortcutRule[];
+  thresholds: SensorThresholds;
   logs: ActivityLogEntry[];
 }> {
-  const [settings, buttons, macros, schedules, logs] = await Promise.all([
+  const [settings, rules, thresholds, logs] = await Promise.all([
     readJson<AppSettings>(KEYS.SETTINGS, DEFAULT_SETTINGS),
-    readJson<RemoteButton[]>(KEYS.BUTTONS, DEFAULT_BUTTONS),
-    readJson<Macro[]>(KEYS.MACROS, DEFAULT_MACROS),
-    readJson<ScheduleItem[]>(KEYS.SCHEDULES, DEFAULT_SCHEDULES),
+    readJson<ShortcutRule[]>(KEYS.RULES, DEFAULT_RULES),
+    readJson<SensorThresholds>(KEYS.THRESHOLDS, DEFAULT_THRESHOLDS),
     readJson<ActivityLogEntry[]>(KEYS.LOGS, []),
   ]);
 
   return {
     settings: { ...DEFAULT_SETTINGS, ...settings },
-    buttons: Array.isArray(buttons) ? buttons : DEFAULT_BUTTONS,
-    macros: Array.isArray(macros) ? macros : DEFAULT_MACROS,
-    schedules: Array.isArray(schedules) ? schedules : DEFAULT_SCHEDULES,
+    rules: Array.isArray(rules) ? rules : DEFAULT_RULES,
+    thresholds: { ...DEFAULT_THRESHOLDS, ...thresholds },
     logs: Array.isArray(logs) ? logs : [],
   };
 }
 
 export const saveSettings = (v: AppSettings) => writeJson(KEYS.SETTINGS, v);
-export const saveButtons = (v: RemoteButton[]) => writeJson(KEYS.BUTTONS, v);
-export const saveMacros = (v: Macro[]) => writeJson(KEYS.MACROS, v);
-export const saveSchedules = (v: ScheduleItem[]) => writeJson(KEYS.SCHEDULES, v);
+export const saveRules = (v: ShortcutRule[]) => writeJson(KEYS.RULES, v);
+export const saveThresholds = (v: SensorThresholds) => writeJson(KEYS.THRESHOLDS, v);
 export const saveLogs = (v: ActivityLogEntry[]) => writeJson(KEYS.LOGS, v.slice(0, 200));
 
 export async function resetAllData(): Promise<void> {

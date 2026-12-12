@@ -65,7 +65,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package LockLEDRemote.ipa
+      - name: Package XDKShortcutRemote.ipa
         working-directory: ios
         run: |
           set -euo pipefail
@@ -76,15 +76,15 @@ jobs:
             exit 1
           fi
           echo "Packaging app: $APP_PATH"
-          rm -rf Payload ../LockLEDRemote.ipa
+          rm -rf Payload ../XDKShortcutRemote.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -r -y ../LockLEDRemote.ipa Payload
-          ls -lh ../LockLEDRemote.ipa
+          zip -r -y ../XDKShortcutRemote.ipa Payload
+          ls -lh ../XDKShortcutRemote.ipa
 
-      - name: Upload LockLEDRemote-IPA artifact
+      - name: Upload XDKShortcutRemote-IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LockLEDRemote-IPA
-          path: LockLEDRemote.ipa
+          name: XDKShortcutRemote-IPA
+          path: XDKShortcutRemote.ipa
           retention-days: 30

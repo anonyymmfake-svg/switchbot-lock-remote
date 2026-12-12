@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Alert,
-  Animated,
   Modal,
   Pressable,
   ScrollView,
@@ -13,346 +12,234 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { BUTTON_ICONS, BUTTON_PALETTE, COLORS, COMMAND_LABELS } from '../theme';
+import {
+  COLORS,
+  getEventMeta,
+  RULE_ICONS,
+  RULE_PALETTE,
+  XDK_EVENTS,
+} from '../theme';
 import {
   AppSettings,
+  BleConnectionState,
   IoniconName,
-  LedPulseState,
-  LockCommand,
-  LockStatus,
-  RemoteButton,
+  LastEventBanner,
+  ShortcutRule,
+  TriggerCategory,
+  XdkEventCode,
 } from '../types';
 
 interface RemoteScreenProps {
   settings: AppSettings;
-  status: LockStatus | null;
-  statusLoading: boolean;
-  buttons: RemoteButton[];
-  ledPulse: LedPulseState | null;
-  sendingButtonId: string | null;
-  onTriggerButton: (btn: RemoteButton) => void;
-  onSaveButtons: (next: RemoteButton[]) => void;
-  onRefreshStatus: () => void;
+  connectionState: BleConnectionState;
+  connectedDeviceName: string;
+  rules: ShortcutRule[];
+  lastEvent: LastEventBanner | null;
+  onSaveRules: (next: ShortcutRule[]) => void;
+  onTestRule: (rule: ShortcutRule) => void;
+  onToggleGlobal: (enabled: boolean) => void;
+  onGoConnect: () => void;
 }
+
+type CategoryFilter = 'all' | TriggerCategory;
+
+const CATEGORIES: { key: CategoryFilter; label: string }[] = [
+  { key: 'all', label: 'Alle' },
+  { key: 'button', label: 'Taster' },
+  { key: 'motion', label: 'Bewegung' },
+  { key: 'audio', label: 'Audio' },
+  { key: 'environment', label: 'Umwelt' },
+];
 
 export function RemoteScreen({
   settings,
-  status,
-  statusLoading,
-  buttons,
-  ledPulse,
-  sendingButtonId,
-  onTriggerButton,
-  onSaveButtons,
-  onRefreshStatus,
+  connectionState,
+  connectedDeviceName,
+  rules,
+  lastEvent,
+  onSaveRules,
+  onTestRule,
+  onToggleGlobal,
+  onGoConnect,
 }: RemoteScreenProps) {
-  const [editMode, setEditMode] = useState(false);
+  const [filter, setFilter] = useState<CategoryFilter>('all');
   const [modalVisible, setModalVisible] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  // Form state
-  const [name, setName] = useState('');
-  const [subtitle, setSubtitle] = useState('');
-  const [command, setCommand] = useState<LockCommand>('unlock');
-  const [icon, setIcon] = useState<IoniconName>('bulb');
-  const [color, setColor] = useState<string>(BUTTON_PALETTE[0]);
-  const [confirmBeforeSend, setConfirmBeforeSend] = useState(false);
+  // Modal fields
+  const [eventCode, setEventCode] = useState<XdkEventCode>('B1S');
+  const [label, setLabel] = useState('');
+  const [shortcutName, setShortcutName] = useState('');
+  const [inputText, setInputText] = useState('');
+  const [cooldownStr, setCooldownStr] = useState('2');
+  const [enabled, setEnabled] = useState(true);
+  const [ledAck, setLedAck] = useState(true);
   const [haptic, setHaptic] = useState(true);
+  const [icon, setIcon] = useState<IoniconName>('radio-button-on');
+  const [color, setColor] = useState<string>(RULE_PALETTE[0]);
 
-  // LED pulse glow animation
-  const pulseAnim = useRef(new Animated.Value(0)).current;
-  const progressAnim = useRef(new Animated.Value(0)).current;
+  const filteredRules = useMemo(() => {
+    if (filter === 'all') return rules;
+    return rules.filter((r) => getEventMeta(r.eventCode).category === filter);
+  }, [rules, filter]);
 
-  useEffect(() => {
-    if (ledPulse?.active) {
-      pulseAnim.setValue(1);
-      progressAnim.setValue(1);
-      Animated.parallel([
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1,
-            duration: Math.max(200, ledPulse.durationMs - 400),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 0,
-            duration: 400,
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.timing(progressAnim, {
-          toValue: 0,
-          duration: ledPulse.durationMs,
-          useNativeDriver: false,
-        }),
-      ]).start();
-    } else {
-      pulseAnim.setValue(0);
-      progressAnim.setValue(0);
-    }
-  }, [ledPulse, pulseAnim, progressAnim]);
+  const activeCount = useMemo(
+    () => rules.filter((r) => r.enabled && r.shortcutName.trim().length > 0).length,
+    [rules]
+  );
 
   const openCreateModal = () => {
+    const meta = getEventMeta('B1S');
     setEditingId(null);
-    setName('');
-    setSubtitle('');
-    setCommand('unlock');
-    setIcon('bulb');
-    setColor(BUTTON_PALETTE[0]);
-    setConfirmBeforeSend(false);
+    setEventCode('B1S');
+    setLabel(meta.title);
+    setShortcutName('');
+    setInputText('');
+    setCooldownStr('2');
+    setEnabled(true);
+    setLedAck(true);
     setHaptic(true);
+    setIcon(meta.defaultIcon);
+    setColor(meta.defaultColor);
     setModalVisible(true);
   };
 
-  const openEditModal = (btn: RemoteButton) => {
-    setEditingId(btn.id);
-    setName(btn.name);
-    setSubtitle(btn.subtitle);
-    setCommand(btn.command);
-    setIcon(btn.icon);
-    setColor(btn.color);
-    setConfirmBeforeSend(btn.confirmBeforeSend);
-    setHaptic(btn.haptic);
+  const openEditModal = (rule: ShortcutRule) => {
+    setEditingId(rule.id);
+    setEventCode(rule.eventCode);
+    setLabel(rule.label);
+    setShortcutName(rule.shortcutName);
+    setInputText(rule.inputText);
+    setCooldownStr(String(rule.cooldownSeconds));
+    setEnabled(rule.enabled);
+    setLedAck(rule.ledAck);
+    setHaptic(rule.haptic);
+    setIcon(rule.icon);
+    setColor(rule.color);
     setModalVisible(true);
   };
 
-  const handleSaveButton = () => {
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      Alert.alert('Name fehlt', 'Bitte gib dem Button einen Namen.');
+  const handleSelectEventCode = (code: XdkEventCode) => {
+    const meta = getEventMeta(code);
+    setEventCode(code);
+    if (!editingId) {
+      setLabel(meta.title);
+      setIcon(meta.defaultIcon);
+      setColor(meta.defaultColor);
+    }
+  };
+
+  const handleSave = () => {
+    const cleanShortcut = shortcutName.trim();
+    if (!cleanShortcut) {
+      Alert.alert(
+        'Kurzbefehl-Name fehlt',
+        'Gib den exakten Namen deines Apple Kurzbefehls ein (z. B. „Musik Play/Pause“).'
+      );
       return;
     }
-
-    const nextBtn: RemoteButton = {
-      id: editingId ?? `btn-${Date.now()}`,
-      name: trimmedName,
-      subtitle: subtitle.trim() || COMMAND_LABELS[command],
-      command,
+    const cd = Math.max(0, Math.min(3600, parseInt(cooldownStr || '0', 10) || 0));
+    const nextRule: ShortcutRule = {
+      id: editingId ?? `rule-${Date.now()}`,
+      eventCode,
+      label: label.trim() || getEventMeta(eventCode).title,
+      shortcutName: cleanShortcut,
+      inputText: inputText.trim(),
+      enabled,
+      cooldownSeconds: cd,
+      ledAck,
+      haptic,
       icon,
       color,
-      confirmBeforeSend,
-      haptic,
     };
 
     if (editingId) {
-      onSaveButtons(buttons.map((b) => (b.id === editingId ? nextBtn : b)));
+      onSaveRules(rules.map((r) => (r.id === editingId ? nextRule : r)));
     } else {
-      onSaveButtons([...buttons, nextBtn]);
+      onSaveRules([...rules, nextRule]);
     }
     setModalVisible(false);
   };
 
-  const handleDeleteButton = (btn: RemoteButton) => {
-    Alert.alert(
-      'Button löschen?',
-      `Soll "${btn.name}" wirklich entfernt werden?`,
-      [
-        { text: 'Abbrechen', style: 'cancel' },
-        {
-          text: 'Löschen',
-          style: 'destructive',
-          onPress: () => onSaveButtons(buttons.filter((b) => b.id !== btn.id)),
-        },
-      ]
-    );
+  const handleToggleRule = (id: string, val: boolean) => {
+    onSaveRules(rules.map((r) => (r.id === id ? { ...r, enabled: val } : r)));
   };
 
-  const moveButton = (index: number, delta: -1 | 1) => {
-    const targetIndex = index + delta;
-    if (targetIndex < 0 || targetIndex >= buttons.length) return;
-    const copy = [...buttons];
-    const [item] = copy.splice(index, 1);
-    copy.splice(targetIndex, 0, item);
-    onSaveButtons(copy);
+  const handleDelete = (rule: ShortcutRule) => {
+    Alert.alert('Zuordnung löschen?', `„${rule.label}“ → „${rule.shortcutName}“ entfernen?`, [
+      { text: 'Abbrechen', style: 'cancel' },
+      {
+        text: 'Löschen',
+        style: 'destructive',
+        onPress: () => onSaveRules(rules.filter((r) => r.id !== rule.id)),
+      },
+    ]);
   };
 
-  const handlePressButton = (btn: RemoteButton) => {
-    if (editMode) {
-      openEditModal(btn);
-      return;
-    }
-    if (btn.confirmBeforeSend) {
-      Alert.alert(
-        btn.name,
-        `Befehl "${btn.command}" jetzt an das Schloss senden?`,
-        [
-          { text: 'Abbrechen', style: 'cancel' },
-          { text: 'Senden', onPress: () => onTriggerButton(btn) },
-        ]
-      );
-    } else {
-      onTriggerButton(btn);
-    }
-  };
+  const badgeColor = settings.demoMode
+    ? COLORS.warning
+    : connectionState === 'connected'
+    ? COLORS.success
+    : COLORS.danger;
 
-  const ledActive = Boolean(ledPulse?.active);
-  const ledColor = ledPulse?.color || COLORS.success;
-  const lockStateLower = (status?.lockState || '').toLowerCase();
+  const badgeBg = settings.demoMode
+    ? COLORS.warningSoft
+    : connectionState === 'connected'
+    ? COLORS.successSoft
+    : COLORS.dangerSoft;
+
+  const badgeLabel = settings.demoMode
+    ? 'DEMO-SIMULATOR'
+    : connectionState === 'connected'
+    ? 'BLE VERBUNDEN'
+    : connectionState === 'connecting'
+    ? 'VERBINDE…'
+    : 'NICHT VERBUNDEN';
 
   return (
     <View style={styles.container}>
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Status & LED Pulse Card */}
+      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        {/* Connection & Last Trigger Card */}
         <View style={styles.statusCard}>
           <View style={styles.statusTopRow}>
-            <View
-              style={[
-                styles.badge,
-                {
-                  backgroundColor: settings.demoMode
-                    ? COLORS.warningSoft
-                    : COLORS.successSoft,
-                  borderColor: settings.demoMode ? COLORS.warning : COLORS.success,
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.badgeDot,
-                  { backgroundColor: settings.demoMode ? COLORS.warning : COLORS.success },
-                ]}
-              />
-              <Text
-                style={[
-                  styles.badgeText,
-                  { color: settings.demoMode ? COLORS.warning : COLORS.success },
-                ]}
-              >
-                {settings.demoMode ? 'DEMO-MODUS' : 'GATEWAY CLOUD'}
-              </Text>
+            <View style={[styles.badge, { backgroundColor: badgeBg, borderColor: badgeColor }]}>
+              <View style={[styles.badgeDot, { backgroundColor: badgeColor }]} />
+              <Text style={[styles.badgeText, { color: badgeColor }]}>{badgeLabel}</Text>
             </View>
 
-            <TouchableOpacity
-              onPress={onRefreshStatus}
-              style={styles.refreshChip}
-              disabled={statusLoading}
-            >
-              <Ionicons
-                name="refresh"
-                size={15}
-                color={statusLoading ? COLORS.textMuted : COLORS.textSecondary}
-              />
-              <Text style={styles.refreshChipText}>
-                {statusLoading ? 'Lade…' : 'Status'}
+            <TouchableOpacity onPress={onGoConnect} style={styles.connectChip}>
+              <Ionicons name="bluetooth" size={14} color={COLORS.primary} />
+              <Text style={styles.connectChipText}>
+                {connectionState === 'connected' ? connectedDeviceName : 'XDK koppeln'}
               </Text>
             </TouchableOpacity>
           </View>
 
-          <Text style={styles.deviceTitle} numberOfLines={1}>
-            {settings.deviceName || 'SwitchBot Smart Lock'}
-          </Text>
-
-          {/* Virtual LED Indicator */}
-          <View style={styles.ledRow}>
-            <View style={styles.ledHousing}>
-              <Animated.View
-                style={[
-                  styles.ledHalo,
-                  {
-                    backgroundColor: ledColor,
-                    opacity: pulseAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [0, 0.35],
-                    }),
-                    transform: [
-                      {
-                        scale: pulseAnim.interpolate({
-                          inputRange: [0, 1],
-                          outputRange: [0.8, 1.35],
-                        }),
-                      },
-                    ],
-                  },
-                ]}
-              />
-              <View
-                style={[
-                  styles.ledCore,
-                  {
-                    backgroundColor: ledActive ? ledColor : '#1E293B',
-                    borderColor: ledActive ? '#FFFFFF' : COLORS.borderLight,
-                    shadowColor: ledActive ? ledColor : 'transparent',
-                    shadowOpacity: ledActive ? 0.95 : 0,
-                    shadowRadius: ledActive ? 14 : 0,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={ledActive ? 'bulb' : 'bulb-outline'}
-                  size={22}
-                  color={ledActive ? '#0B0F17' : COLORS.textMuted}
-                />
-              </View>
-            </View>
-
-            <View style={styles.ledInfo}>
-              <Text style={styles.ledTitle}>
-                {ledActive
-                  ? `LED-Impuls aktiv: ${ledPulse?.label}`
-                  : 'LED-Ausgang im Standby'}
+          <View style={styles.masterRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.masterTitle}>Kurzbefehl-Auslösung aktiv</Text>
+              <Text style={styles.masterSub}>
+                {activeCount} aktive Regeln • Empfängt XDK-Events per BLE
               </Text>
-              <Text style={styles.ledSub}>
-                {ledActive
-                  ? `Befehl "${ledPulse?.command}" (~2,8 s Motor-Impuls)`
-                  : 'Tippe auf einen Button, um einen Impuls auszulösen'}
-              </Text>
-              <View style={styles.ledBarTrack}>
-                <Animated.View
-                  style={[
-                    styles.ledBarFill,
-                    {
-                      backgroundColor: ledColor,
-                      width: progressAnim.interpolate({
-                        inputRange: [0, 1],
-                        outputRange: ['0%', '100%'],
-                      }),
-                    },
-                  ]}
-                />
-              </View>
             </View>
+            <Switch
+              value={settings.globalShortcutEnabled}
+              onValueChange={onToggleGlobal}
+              trackColor={{ false: COLORS.border, true: COLORS.success }}
+            />
           </View>
 
-          {/* Compact Telemetry Row */}
-          <View style={styles.telemetryRow}>
-            <View style={styles.telemetryPill}>
-              <Ionicons
-                name="battery-half"
-                size={16}
-                color={
-                  status?.battery != null && status.battery < 25
-                    ? COLORS.danger
-                    : COLORS.success
-                }
-              />
-              <Text style={styles.telemetryLabel}>Akku</Text>
-              <Text style={styles.telemetryValue}>
-                {status?.battery != null ? `${status.battery}%` : '—'}
-              </Text>
-            </View>
-
-            <View style={styles.telemetryPill}>
-              <Ionicons
-                name="lock-closed-outline"
-                size={16}
-                color={lockStateLower === 'jammed' ? COLORS.warning : COLORS.primary}
-              />
-              <Text style={styles.telemetryLabel}>Schloss</Text>
-              <Text style={styles.telemetryValue}>
-                {status?.lockState || 'unbekannt'}
-              </Text>
-            </View>
-          </View>
-
-          {lockStateLower === 'jammed' && (
-            <View style={styles.jammedHint}>
-              <Ionicons name="information-circle" size={16} color={COLORS.warning} />
-              <Text style={styles.jammedHintText}>
-                Hinweis: „jammed“ ist ohne Motor völlig normal, da das Schloss keine mechanische Endposition erkennt.
-              </Text>
+          {lastEvent && (
+            <View style={[styles.lastEventBox, { borderColor: `${lastEvent.color}66` }]}>
+              <View style={[styles.lastEventDot, { backgroundColor: lastEvent.color }]} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.lastEventTitle} numberOfLines={1}>
+                  Zuletzt: {lastEvent.label} ({lastEvent.eventCode})
+                </Text>
+                <Text style={styles.lastEventSub} numberOfLines={1}>
+                  Kurzbefehl: „{lastEvent.shortcutName}“
+                </Text>
+              </View>
             </View>
           )}
         </View>
@@ -360,158 +247,114 @@ export function RemoteScreen({
         {/* Section Header */}
         <View style={styles.sectionHeader}>
           <View>
-            <Text style={styles.sectionTitle}>Fernbedienung</Text>
+            <Text style={styles.sectionTitle}>XDK → Kurzbefehle</Text>
             <Text style={styles.sectionHint}>
-              Lang drücken zum Bearbeiten • {buttons.length} Buttons
+              Tippen zum Bearbeiten • ▶ zum sofortigen Testen
             </Text>
           </View>
-
-          <View style={styles.headerActions}>
-            <TouchableOpacity
-              onPress={() => setEditMode((v) => !v)}
-              style={[
-                styles.smallActionBtn,
-                editMode && { backgroundColor: COLORS.primarySoft, borderColor: COLORS.primary },
-              ]}
-            >
-              <Ionicons
-                name={editMode ? 'checkmark' : 'create-outline'}
-                size={16}
-                color={editMode ? COLORS.primary : COLORS.textSecondary}
-              />
-              <Text
-                style={[
-                  styles.smallActionText,
-                  editMode && { color: COLORS.primary },
-                ]}
-              >
-                {editMode ? 'Fertig' : 'Sortieren'}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity onPress={openCreateModal} style={styles.addBtn}>
-              <Ionicons name="add" size={18} color="#FFFFFF" />
-              <Text style={styles.addBtnText}>Neu</Text>
-            </TouchableOpacity>
-          </View>
+          <TouchableOpacity onPress={openCreateModal} style={styles.addBtn}>
+            <Ionicons name="add" size={18} color="#FFFFFF" />
+            <Text style={styles.addBtnText}>Neu</Text>
+          </TouchableOpacity>
         </View>
 
-        {/* Remote Buttons List */}
-        {buttons.length === 0 ? (
-          <View style={styles.emptyBox}>
-            <Ionicons name="apps-outline" size={34} color={COLORS.textMuted} />
-            <Text style={styles.emptyTitle}>Noch keine Buttons</Text>
-            <Text style={styles.emptySub}>
-              Tippe auf „Neu“, um deinen ersten LED-Button anzulegen.
-            </Text>
-          </View>
-        ) : (
-          buttons.map((btn, idx) => {
-            const isSending = sendingButtonId === btn.id;
+        {/* Category Filters */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filterRow}
+        >
+          {CATEGORIES.map((c) => {
+            const active = filter === c.key;
             return (
-              <Pressable
-                key={btn.id}
-                onPress={() => handlePressButton(btn)}
-                onLongPress={() => openEditModal(btn)}
-                style={({ pressed }) => [
-                  styles.remoteBtn,
-                  {
-                    borderColor: isSending ? btn.color : COLORS.border,
-                    opacity: pressed ? 0.88 : 1,
-                    transform: [{ scale: pressed ? 0.985 : 1 }],
-                  },
+              <TouchableOpacity
+                key={c.key}
+                onPress={() => setFilter(c.key)}
+                style={[
+                  styles.filterChip,
+                  active && { backgroundColor: COLORS.primary, borderColor: COLORS.primary },
                 ]}
               >
-                <View
+                <Text
                   style={[
-                    styles.remoteBtnIconWrap,
-                    { backgroundColor: `${btn.color}24`, borderColor: `${btn.color}66` },
+                    styles.filterChipText,
+                    active && { color: '#FFFFFF', fontWeight: '700' },
                   ]}
                 >
-                  <Ionicons name={btn.icon} size={26} color={btn.color} />
-                </View>
-
-                <View style={styles.remoteBtnBody}>
-                  <View style={styles.remoteBtnTitleRow}>
-                    <Text style={styles.remoteBtnTitle} numberOfLines={1}>
-                      {btn.name}
-                    </Text>
-                    {btn.confirmBeforeSend && (
-                      <Ionicons
-                        name="shield-checkmark-outline"
-                        size={14}
-                        color={COLORS.textMuted}
-                      />
-                    )}
-                  </View>
-                  <Text style={styles.remoteBtnSub} numberOfLines={1}>
-                    {btn.subtitle}
-                  </Text>
-                  <View style={styles.cmdTagRow}>
-                    <View style={[styles.cmdTag, { backgroundColor: `${btn.color}1A` }]}>
-                      <Text style={[styles.cmdTagText, { color: btn.color }]}>
-                        {btn.command.toUpperCase()}
-                      </Text>
-                    </View>
-                    {btn.haptic && (
-                      <Text style={styles.metaChip}>Haptik</Text>
-                    )}
-                  </View>
-                </View>
-
-                {editMode ? (
-                  <View style={styles.reorderControls}>
-                    <TouchableOpacity
-                      onPress={() => moveButton(idx, -1)}
-                      disabled={idx === 0}
-                      style={[styles.iconTinyBtn, idx === 0 && { opacity: 0.3 }]}
-                    >
-                      <Ionicons name="chevron-up" size={18} color={COLORS.text} />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => moveButton(idx, 1)}
-                      disabled={idx === buttons.length - 1}
-                      style={[
-                        styles.iconTinyBtn,
-                        idx === buttons.length - 1 && { opacity: 0.3 },
-                      ]}
-                    >
-                      <Ionicons name="chevron-down" size={18} color={COLORS.text} />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => openEditModal(btn)}
-                      style={styles.iconTinyBtn}
-                    >
-                      <Ionicons name="pencil" size={16} color={COLORS.primary} />
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={() => handleDeleteButton(btn)}
-                      style={styles.iconTinyBtn}
-                    >
-                      <Ionicons name="trash-outline" size={16} color={COLORS.danger} />
-                    </TouchableOpacity>
-                  </View>
-                ) : (
-                  <View
-                    style={[
-                      styles.sendIndicator,
-                      { backgroundColor: isSending ? btn.color : COLORS.surfaceAlt },
-                    ]}
-                  >
-                    <Ionicons
-                      name={isSending ? 'radio' : 'play'}
-                      size={18}
-                      color={isSending ? '#0B0F17' : btn.color}
-                    />
-                  </View>
-                )}
-              </Pressable>
+                  {c.label}
+                </Text>
+              </TouchableOpacity>
             );
-          })
-        )}
+          })}
+        </ScrollView>
+
+        {/* Rules List */}
+        {filteredRules.map((rule) => {
+          const meta = getEventMeta(rule.eventCode);
+          return (
+            <Pressable
+              key={rule.id}
+              onPress={() => openEditModal(rule)}
+              style={({ pressed }) => [
+                styles.ruleCard,
+                !rule.enabled && { opacity: 0.58 },
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <View
+                style={[
+                  styles.ruleIconWrap,
+                  { backgroundColor: `${rule.color}22`, borderColor: `${rule.color}55` },
+                ]}
+              >
+                <Ionicons name={rule.icon} size={22} color={rule.color} />
+              </View>
+
+              <View style={styles.ruleBody}>
+                <View style={styles.ruleTopLine}>
+                  <Text style={styles.ruleLabel} numberOfLines={1}>
+                    {rule.label}
+                  </Text>
+                  <View style={[styles.codeTag, { backgroundColor: `${rule.color}1C` }]}>
+                    <Text style={[styles.codeTagText, { color: rule.color }]}>
+                      {rule.eventCode}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.shortcutLine}>
+                  <Ionicons name="layers-outline" size={13} color={COLORS.cyan} />
+                  <Text style={styles.shortcutName} numberOfLines={1}>
+                    {rule.shortcutName || 'Kein Kurzbefehl gesetzt'}
+                  </Text>
+                </View>
+
+                <Text style={styles.ruleMeta} numberOfLines={1}>
+                  {meta.sensorName} • Cooldown {rule.cooldownSeconds}s
+                  {rule.inputText ? ` • Input aktiv` : ''}
+                </Text>
+              </View>
+
+              <View style={styles.ruleRight}>
+                <Switch
+                  value={rule.enabled}
+                  onValueChange={(v) => handleToggleRule(rule.id, v)}
+                  trackColor={{ false: COLORS.border, true: rule.color }}
+                />
+                <TouchableOpacity
+                  onPress={() => onTestRule(rule)}
+                  style={styles.testBtn}
+                >
+                  <Ionicons name="play" size={14} color={COLORS.text} />
+                  <Text style={styles.testBtnText}>Test</Text>
+                </TouchableOpacity>
+              </View>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
-      {/* Button Create / Edit Modal */}
+      {/* Rule Editor Modal */}
       <Modal
         visible={modalVisible}
         animationType="slide"
@@ -522,7 +365,7 @@ export function RemoteScreen({
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
-                {editingId ? 'Button bearbeiten' : 'Neuer Remote-Button'}
+                {editingId ? 'Zuordnung bearbeiten' : 'Neue Kurzbefehl-Regel'}
               </Text>
               <TouchableOpacity onPress={() => setModalVisible(false)}>
                 <Ionicons name="close" size={24} color={COLORS.textSecondary} />
@@ -530,53 +373,81 @@ export function RemoteScreen({
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Text style={styles.fieldLabel}>Name</Text>
-              <TextInput
-                style={styles.input}
-                value={name}
-                onChangeText={setName}
-                placeholder="z. B. LED Grün An"
-                placeholderTextColor={COLORS.textMuted}
-              />
-
-              <Text style={styles.fieldLabel}>Untertitel</Text>
-              <TextInput
-                style={styles.input}
-                value={subtitle}
-                onChangeText={setSubtitle}
-                placeholder="z. B. Vorwärts-Impuls (~2,8 s)"
-                placeholderTextColor={COLORS.textMuted}
-              />
-
-              <Text style={styles.fieldLabel}>SwitchBot Befehl</Text>
-              <View style={styles.segmentRow}>
-                {(['unlock', 'lock', 'deadbolt'] as LockCommand[]).map((cmd) => (
-                  <TouchableOpacity
-                    key={cmd}
-                    onPress={() => setCommand(cmd)}
-                    style={[
-                      styles.segmentBtn,
-                      command === cmd && {
-                        backgroundColor: COLORS.primarySoft,
-                        borderColor: COLORS.primary,
-                      },
-                    ]}
-                  >
-                    <Text
+              <Text style={styles.fieldLabel}>XDK-Auslöser (Event)</Text>
+              <View style={styles.eventGrid}>
+                {XDK_EVENTS.map((ev) => {
+                  const active = eventCode === ev.code;
+                  return (
+                    <TouchableOpacity
+                      key={ev.code}
+                      onPress={() => handleSelectEventCode(ev.code)}
                       style={[
-                        styles.segmentText,
-                        command === cmd && { color: COLORS.primary, fontWeight: '700' },
+                        styles.eventOption,
+                        active && {
+                          borderColor: ev.defaultColor,
+                          backgroundColor: `${ev.defaultColor}22`,
+                        },
                       ]}
                     >
-                      {cmd}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
+                      <Text
+                        style={[
+                          styles.eventOptionCode,
+                          active && { color: ev.defaultColor },
+                        ]}
+                      >
+                        {ev.code}
+                      </Text>
+                      <Text style={styles.eventOptionTitle} numberOfLines={1}>
+                        {ev.shortLabel}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
+
+              <Text style={styles.fieldLabel}>Anzeigename in der App</Text>
+              <TextInput
+                style={styles.input}
+                value={label}
+                onChangeText={setLabel}
+                placeholder="z. B. Button 1 (Kurz)"
+                placeholderTextColor={COLORS.textMuted}
+              />
+
+              <Text style={styles.fieldLabel}>Apple Kurzbefehl-Name (exakt!)</Text>
+              <TextInput
+                style={styles.input}
+                value={shortcutName}
+                onChangeText={setShortcutName}
+                placeholder="z. B. Musik Play/Pause"
+                placeholderTextColor={COLORS.textMuted}
+                autoCorrect={false}
+              />
+
+              <Text style={styles.fieldLabel}>
+                Optionaler Eingabetext (Platzhalter: {'{{temp}}'}, {'{{hum}}'}, {'{{lux}}'}, {'{{event}}'})
+              </Text>
+              <TextInput
+                style={styles.input}
+                value={inputText}
+                onChangeText={setInputText}
+                placeholder="Leer lassen oder z. B. {{temp}} °C"
+                placeholderTextColor={COLORS.textMuted}
+              />
+
+              <Text style={styles.fieldLabel}>Cooldown (Sekunden)</Text>
+              <TextInput
+                style={styles.input}
+                value={cooldownStr}
+                onChangeText={setCooldownStr}
+                keyboardType="number-pad"
+                placeholder="2"
+                placeholderTextColor={COLORS.textMuted}
+              />
 
               <Text style={styles.fieldLabel}>Farbe</Text>
               <View style={styles.paletteRow}>
-                {BUTTON_PALETTE.map((hex) => (
+                {RULE_PALETTE.map((hex) => (
                   <TouchableOpacity
                     key={hex}
                     onPress={() => setColor(hex)}
@@ -595,21 +466,18 @@ export function RemoteScreen({
 
               <Text style={styles.fieldLabel}>Icon</Text>
               <View style={styles.iconGrid}>
-                {BUTTON_ICONS.map((ic) => (
+                {RULE_ICONS.map((ic) => (
                   <TouchableOpacity
                     key={ic}
                     onPress={() => setIcon(ic)}
                     style={[
                       styles.iconOption,
-                      icon === ic && {
-                        borderColor: color,
-                        backgroundColor: `${color}22`,
-                      },
+                      icon === ic && { borderColor: color, backgroundColor: `${color}22` },
                     ]}
                   >
                     <Ionicons
                       name={ic}
-                      size={22}
+                      size={20}
                       color={icon === ic ? color : COLORS.textSecondary}
                     />
                   </TouchableOpacity>
@@ -618,24 +486,30 @@ export function RemoteScreen({
 
               <View style={styles.switchRow}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.switchLabel}>Sicherheitsabfrage</Text>
-                  <Text style={styles.switchHint}>
-                    Vor dem Senden kurz bestätigen lassen
-                  </Text>
+                  <Text style={styles.switchLabel}>Regel aktiv</Text>
                 </View>
                 <Switch
-                  value={confirmBeforeSend}
-                  onValueChange={setConfirmBeforeSend}
+                  value={enabled}
+                  onValueChange={setEnabled}
                   trackColor={{ false: COLORS.border, true: COLORS.primary }}
                 />
               </View>
 
               <View style={styles.switchRow}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.switchLabel}>Haptisches Feedback</Text>
-                  <Text style={styles.switchHint}>
-                    Kurze Vibration beim Auslösen
-                  </Text>
+                  <Text style={styles.switchLabel}>XDK LED-Bestätigung (L:OK)</Text>
+                  <Text style={styles.switchHint}>Lässt die XDK-LED kurz aufblinken</Text>
+                </View>
+                <Switch
+                  value={ledAck}
+                  onValueChange={setLedAck}
+                  trackColor={{ false: COLORS.border, true: COLORS.primary }}
+                />
+              </View>
+
+              <View style={styles.switchRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.switchLabel}>Haptik auf dem iPhone</Text>
                 </View>
                 <Switch
                   value={haptic}
@@ -648,9 +522,9 @@ export function RemoteScreen({
                 {editingId && (
                   <TouchableOpacity
                     onPress={() => {
-                      const found = buttons.find((b) => b.id === editingId);
+                      const found = rules.find((r) => r.id === editingId);
                       setModalVisible(false);
-                      if (found) handleDeleteButton(found);
+                      if (found) handleDelete(found);
                     }}
                     style={styles.deleteBtn}
                   >
@@ -663,7 +537,7 @@ export function RemoteScreen({
                 >
                   <Text style={styles.cancelBtnText}>Abbrechen</Text>
                 </TouchableOpacity>
-                <TouchableOpacity onPress={handleSaveButton} style={styles.saveBtn}>
+                <TouchableOpacity onPress={handleSave} style={styles.saveBtn}>
                   <Text style={styles.saveBtnText}>Speichern</Text>
                 </TouchableOpacity>
               </View>
@@ -681,16 +555,16 @@ const styles = StyleSheet.create({
   statusCard: {
     backgroundColor: COLORS.surface,
     borderRadius: 18,
-    padding: 16,
+    padding: 15,
     borderWidth: 1,
     borderColor: COLORS.border,
-    marginBottom: 20,
+    marginBottom: 18,
   },
   statusTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 8,
+    marginBottom: 12,
   },
   badge: {
     flexDirection: 'row',
@@ -702,112 +576,48 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   badgeDot: { width: 7, height: 7, borderRadius: 4 },
-  badgeText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.6 },
-  refreshChip: {
+  badgeText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
+  connectChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: COLORS.surfaceAlt,
+    backgroundColor: COLORS.primarySoft,
   },
-  refreshChipText: { color: COLORS.textSecondary, fontSize: 12, fontWeight: '600' },
-  deviceTitle: {
-    color: COLORS.text,
-    fontSize: 19,
-    fontWeight: '700',
-    marginBottom: 14,
-  },
-  ledRow: {
+  connectChipText: { color: COLORS.primary, fontSize: 12, fontWeight: '700' },
+  masterRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
+    gap: 10,
     backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 14,
+    borderRadius: 12,
     padding: 12,
-    marginBottom: 12,
   },
-  ledHousing: {
-    width: 54,
-    height: 54,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ledHalo: {
-    position: 'absolute',
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-  },
-  ledCore: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    borderWidth: 1.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ledInfo: { flex: 1 },
-  ledTitle: { color: COLORS.text, fontSize: 14, fontWeight: '700' },
-  ledSub: { color: COLORS.textSecondary, fontSize: 12, marginTop: 2 },
-  ledBarTrack: {
-    height: 5,
-    borderRadius: 3,
-    backgroundColor: COLORS.border,
-    marginTop: 8,
-    overflow: 'hidden',
-  },
-  ledBarFill: { height: '100%', borderRadius: 3 },
-  telemetryRow: { flexDirection: 'row', gap: 10 },
-  telemetryPill: {
-    flex: 1,
+  masterTitle: { color: COLORS.text, fontSize: 15, fontWeight: '700' },
+  masterSub: { color: COLORS.textSecondary, fontSize: 12, marginTop: 2 },
+  lastEventBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 10,
+    marginTop: 10,
     backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  telemetryLabel: { color: COLORS.textMuted, fontSize: 12 },
-  telemetryValue: {
-    color: COLORS.text,
-    fontSize: 13,
-    fontWeight: '700',
-    marginLeft: 'auto',
-  },
-  jammedHint: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    backgroundColor: COLORS.warningSoft,
     borderRadius: 10,
     padding: 10,
-    marginTop: 10,
+    borderWidth: 1,
   },
-  jammedHintText: { flex: 1, color: '#FDE68A', fontSize: 12, lineHeight: 17 },
+  lastEventDot: { width: 10, height: 10, borderRadius: 5 },
+  lastEventTitle: { color: COLORS.text, fontSize: 13, fontWeight: '700' },
+  lastEventSub: { color: COLORS.cyan, fontSize: 12, marginTop: 1 },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    marginBottom: 10,
   },
   sectionTitle: { color: COLORS.text, fontSize: 18, fontWeight: '700' },
   sectionHint: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  smallActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 10,
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  smallActionText: { color: COLORS.textSecondary, fontSize: 12, fontWeight: '600' },
   addBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -818,66 +628,57 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primary,
   },
   addBtnText: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
-  remoteBtn: {
+  filterRow: { gap: 8, paddingBottom: 12 },
+  filterChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  filterChipText: { color: COLORS.textSecondary, fontSize: 12, fontWeight: '600' },
+  ruleCard: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: COLORS.surface,
     borderRadius: 16,
-    padding: 14,
-    borderWidth: 1.5,
-    marginBottom: 12,
-    gap: 14,
-  },
-  remoteBtnIconWrap: {
-    width: 52,
-    height: 52,
-    borderRadius: 14,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  remoteBtnBody: { flex: 1 },
-  remoteBtnTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  remoteBtnTitle: { color: COLORS.text, fontSize: 16, fontWeight: '700' },
-  remoteBtnSub: { color: COLORS.textSecondary, fontSize: 13, marginTop: 2 },
-  cmdTagRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
-  cmdTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 },
-  cmdTagText: { fontSize: 10, fontWeight: '800', letterSpacing: 0.5 },
-  metaChip: { color: COLORS.textMuted, fontSize: 11 },
-  sendIndicator: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  reorderControls: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  iconTinyBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  emptyBox: {
-    alignItems: 'center',
-    padding: 32,
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
+    padding: 13,
     borderWidth: 1,
     borderColor: COLORS.border,
+    marginBottom: 10,
+    gap: 12,
   },
-  emptyTitle: { color: COLORS.text, fontSize: 16, fontWeight: '700', marginTop: 10 },
-  emptySub: {
-    color: COLORS.textSecondary,
-    fontSize: 13,
-    textAlign: 'center',
-    marginTop: 4,
+  ruleIconWrap: {
+    width: 46,
+    height: 46,
+    borderRadius: 13,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
+  ruleBody: { flex: 1 },
+  ruleTopLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  ruleLabel: { color: COLORS.text, fontSize: 15, fontWeight: '700', flexShrink: 1 },
+  codeTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 },
+  codeTagText: { fontSize: 10, fontWeight: '800' },
+  shortcutLine: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 4 },
+  shortcutName: { color: COLORS.cyan, fontSize: 13, fontWeight: '600', flex: 1 },
+  ruleMeta: { color: COLORS.textMuted, fontSize: 11, marginTop: 3 },
+  ruleRight: { alignItems: 'flex-end', gap: 8 },
+  testBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.surfaceElevated,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  testBtnText: { color: COLORS.text, fontSize: 11, fontWeight: '700' },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.72)',
+    backgroundColor: 'rgba(0,0,0,0.72)',
     justifyContent: 'flex-end',
   },
   modalCard: {
@@ -885,7 +686,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     padding: 20,
-    maxHeight: '90%',
+    maxHeight: '92%',
     borderTopWidth: 1,
     borderColor: COLORS.borderLight,
   },
@@ -893,17 +694,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 14,
+    marginBottom: 10,
   },
   modalTitle: { color: COLORS.text, fontSize: 18, fontWeight: '700' },
   fieldLabel: {
     color: COLORS.textSecondary,
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '700',
     marginTop: 12,
     marginBottom: 6,
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
   },
   input: {
     backgroundColor: COLORS.surfaceAlt,
@@ -915,31 +715,32 @@ const styles = StyleSheet.create({
     color: COLORS.text,
     fontSize: 15,
   },
-  segmentRow: { flexDirection: 'row', gap: 8 },
-  segmentBtn: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: 10,
+  eventGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  eventOption: {
+    width: '31%',
     backgroundColor: COLORS.surfaceAlt,
+    borderRadius: 10,
     borderWidth: 1,
     borderColor: COLORS.border,
+    padding: 8,
     alignItems: 'center',
   },
-  segmentText: { color: COLORS.textSecondary, fontSize: 13, fontWeight: '600' },
+  eventOptionCode: { color: COLORS.text, fontSize: 12, fontWeight: '800' },
+  eventOptionTitle: { color: COLORS.textSecondary, fontSize: 11, marginTop: 2 },
   paletteRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   colorSwatch: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
   colorSwatchActive: { borderWidth: 2.5, borderColor: '#FFFFFF' },
   iconGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   iconOption: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
+    width: 42,
+    height: 42,
+    borderRadius: 11,
     backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1.5,
     borderColor: COLORS.border,
@@ -950,16 +751,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 14,
-    paddingVertical: 6,
+    marginTop: 12,
+    paddingVertical: 4,
   },
-  switchLabel: { color: COLORS.text, fontSize: 15, fontWeight: '600' },
+  switchLabel: { color: COLORS.text, fontSize: 14, fontWeight: '600' },
   switchHint: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
   modalFooter: {
     flexDirection: 'row',
-    alignItems: 'center',
     gap: 10,
-    marginTop: 20,
+    marginTop: 18,
     marginBottom: 12,
   },
   deleteBtn: {

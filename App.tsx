@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -10,53 +11,47 @@ import { StatusBar } from 'expo-status-bar';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { fetchLockStatus, sendLockCommand } from './src/api/switchbot';
 import {
-  DEFAULT_BUTTONS,
-  DEFAULT_MACROS,
-  DEFAULT_SCHEDULES,
+  DEFAULT_RULES,
   DEFAULT_SETTINGS,
+  DEFAULT_THRESHOLDS,
 } from './src/defaults';
+import { formatShortcutInput, runAppleShortcut } from './src/services/shortcuts';
+import { ParsedXdkPacket, xdkBle } from './src/services/xdkBle';
 import {
   loadAllData,
   resetAllData,
-  saveButtons,
   saveLogs,
-  saveMacros,
-  saveSchedules,
+  saveRules,
   saveSettings,
+  saveThresholds,
 } from './src/storage';
-import { COLORS } from './src/theme';
+import { COLORS, getEventMeta } from './src/theme';
 import {
   ActivityLogEntry,
   AppSettings,
-  AutoRefreshInterval,
-  CountdownState,
+  BleConnectionState,
+  BleDiscoveredDevice,
   IoniconName,
-  LedPulseState,
-  LockCommand,
-  LockStatus,
+  LastEventBanner,
   LogCategory,
-  Macro,
-  MacroRunProgress,
-  RemoteButton,
-  ScheduleItem,
-  ScheduleTarget,
+  SensorTelemetry,
+  SensorThresholds,
+  ShortcutRule,
   TabKey,
+  XdkEventCode,
 } from './src/types';
 import { RemoteScreen } from './src/screens/RemoteScreen';
-import { MacrosScreen } from './src/screens/MacrosScreen';
-import { TimerScreen } from './src/screens/TimerScreen';
-import { StatusScreen } from './src/screens/StatusScreen';
+import { SensorsScreen } from './src/screens/SensorsScreen';
+import { ConnectScreen } from './src/screens/ConnectScreen';
+import { LogScreen } from './src/screens/LogScreen';
 import { SetupScreen } from './src/screens/SetupScreen';
 
-const LED_PULSE_MS = 2800;
-
 const TABS: { key: TabKey; label: string; icon: IoniconName; activeIcon: IoniconName }[] = [
-  { key: 'remote', label: 'Remote', icon: 'bulb-outline', activeIcon: 'bulb' },
-  { key: 'macros', label: 'Makros', icon: 'git-network-outline', activeIcon: 'git-network' },
-  { key: 'timer', label: 'Timer', icon: 'timer-outline', activeIcon: 'timer' },
-  { key: 'status', label: 'Status', icon: 'pulse-outline', activeIcon: 'pulse' },
+  { key: 'remote', label: 'Remote', icon: 'layers-outline', activeIcon: 'layers' },
+  { key: 'sensors', label: 'Sensoren', icon: 'pulse-outline', activeIcon: 'pulse' },
+  { key: 'connect', label: 'Verbinden', icon: 'bluetooth-outline', activeIcon: 'bluetooth' },
+  { key: 'log', label: 'Log', icon: 'document-text-outline', activeIcon: 'document-text' },
   { key: 'setup', label: 'Setup', icon: 'settings-outline', activeIcon: 'settings' },
 ];
 
@@ -70,14 +65,8 @@ async function triggerHaptic(type: 'light' | 'medium' | 'error' = 'medium') {
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     }
   } catch {
-    // Ignore on platforms without haptics
+    // ignore on unsupported platforms
   }
-}
-
-function getCommandColor(cmd: LockCommand): string {
-  if (cmd === 'unlock') return COLORS.success;
-  if (cmd === 'lock') return COLORS.primary;
-  return COLORS.warning;
 }
 
 function MainApp() {
@@ -85,27 +74,37 @@ function MainApp() {
   const [activeTab, setActiveTab] = useState<TabKey>('remote');
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [buttons, setButtons] = useState<RemoteButton[]>(DEFAULT_BUTTONS);
-  const [macros, setMacros] = useState<Macro[]>(DEFAULT_MACROS);
-  const [schedules, setSchedules] = useState<ScheduleItem[]>(DEFAULT_SCHEDULES);
+  const [rules, setRules] = useState<ShortcutRule[]>(DEFAULT_RULES);
+  const [thresholds, setThresholds] = useState<SensorThresholds>(DEFAULT_THRESHOLDS);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
 
-  const [status, setStatus] = useState<LockStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(false);
-  const [sendingButtonId, setSendingButtonId] = useState<string | null>(null);
-  const [ledPulse, setLedPulse] = useState<LedPulseState | null>(null);
-  const [runningMacro, setRunningMacro] = useState<MacroRunProgress | null>(null);
-  const [countdown, setCountdown] = useState<CountdownState | null>(null);
+  const [connectionState, setConnectionState] = useState<BleConnectionState>('disconnected');
+  const [connectedDeviceName, setConnectedDeviceName] = useState('XDK_REMOTE');
+  const [discoveredDevices, setDiscoveredDevices] = useState<BleDiscoveredDevice[]>([]);
+  const [bleError, setBleError] = useState<string | null>(null);
+  const [lastEvent, setLastEvent] = useState<LastEventBanner | null>(null);
 
+  const [telemetry, setTelemetry] = useState<SensorTelemetry>({
+    temperatureC: 22.8,
+    humidityPct: 47,
+    lightLux: 185,
+    batteryPct: 92,
+    updatedAt: null,
+  });
+
+  // Refs for BLE callbacks
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const macrosRef = useRef(macros);
-  macrosRef.current = macros;
-  const schedulesRef = useRef(schedules);
-  schedulesRef.current = schedules;
+  const rulesRef = useRef(rules);
+  rulesRef.current = rules;
+  const thresholdsRef = useRef(thresholds);
+  thresholdsRef.current = thresholds;
+  const telemetryRef = useRef(telemetry);
+  telemetryRef.current = telemetry;
+  const connectionStateRef = useRef(connectionState);
+  connectionStateRef.current = connectionState;
 
-  const ledTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const macroCancelRef = useRef(false);
+  const cooldownMapRef = useRef<Record<string, number>>({});
 
   const appendLog = useCallback(
     (category: LogCategory, title: string, detail: string, success: boolean) => {
@@ -126,36 +125,166 @@ function MainApp() {
     []
   );
 
-  const triggerLedIndicator = useCallback(
-    (command: LockCommand, label: string, color?: string) => {
-      if (ledTimerRef.current) clearTimeout(ledTimerRef.current);
-      setLedPulse({
-        active: true,
-        color: color || getCommandColor(command),
-        label,
-        command,
-        startedAt: Date.now(),
-        durationMs: LED_PULSE_MS,
+  const executeRule = useCallback(
+    async (rule: ShortcutRule, isManualTest: boolean) => {
+      const now = Date.now();
+      if (!isManualTest && rule.cooldownSeconds > 0) {
+        const lastTs = cooldownMapRef.current[rule.id] ?? 0;
+        if (now - lastTs < rule.cooldownSeconds * 1000) {
+          return;
+        }
+      }
+      cooldownMapRef.current[rule.id] = now;
+
+      if (rule.haptic) void triggerHaptic('medium');
+
+      const formattedInput = formatShortcutInput(
+        rule.inputText,
+        rule.eventCode,
+        telemetryRef.current
+      );
+
+      setLastEvent({
+        eventCode: rule.eventCode,
+        label: rule.label,
+        shortcutName: rule.shortcutName,
+        color: rule.color,
+        triggeredAt: now,
       });
-      ledTimerRef.current = setTimeout(() => {
-        setLedPulse(null);
-      }, LED_PULSE_MS);
+
+      const res = await runAppleShortcut(rule.shortcutName, formattedInput);
+
+      if (res.ok) {
+        appendLog(
+          'shortcut',
+          `Kurzbefehl: ${rule.shortcutName}`,
+          `${isManualTest ? 'Manueller Test' : `XDK Event ${rule.eventCode}`}${
+            formattedInput ? ` • Input: "${formattedInput}"` : ''
+          }`,
+          true
+        );
+        if (rule.ledAck && connectionStateRef.current === 'connected') {
+          try {
+            await xdkBle.sendCommand('L:OK');
+          } catch {
+            // ignore LED ack failure
+          }
+        }
+      } else {
+        if (rule.haptic) void triggerHaptic('error');
+        appendLog(
+          'error',
+          `Kurzbefehl fehlgeschlagen: ${rule.shortcutName}`,
+          res.error || 'Unbekannter Fehler',
+          false
+        );
+        if (isManualTest) {
+          Alert.alert('Kurzbefehl konnte nicht geöffnet werden', res.error || 'Unbekannter Fehler');
+        }
+      }
     },
-    []
+    [appendLog]
   );
 
-  const refreshStatus = useCallback(async () => {
-    setStatusLoading(true);
-    try {
-      const next = await fetchLockStatus(settingsRef.current);
-      setStatus(next);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Status-Abruf fehlgeschlagen';
-      appendLog('error', 'Status-Abruf fehlgeschlagen', msg, false);
-    } finally {
-      setStatusLoading(false);
-    }
-  }, [appendLog]);
+  const handleIncomingEvent = useCallback(
+    (code: XdkEventCode, sourceLabel: string) => {
+      const meta = getEventMeta(code);
+      const logCat: LogCategory = meta.category === 'button' ? 'button' : 'sensor';
+      appendLog(logCat, `XDK Event: ${meta.title}`, `${sourceLabel} (${code})`, true);
+
+      if (!settingsRef.current.globalShortcutEnabled) return;
+
+      const matching = rulesRef.current.filter(
+        (r) => r.enabled && r.eventCode === code && r.shortcutName.trim().length > 0
+      );
+
+      for (const rule of matching) {
+        void executeRule(rule, false);
+      }
+    },
+    [appendLog, executeRule]
+  );
+
+  const handlePacket = useCallback(
+    (packet: ParsedXdkPacket) => {
+      if (packet.kind === 'event') {
+        handleIncomingEvent(packet.code, 'BLE');
+        return;
+      }
+
+      if (packet.kind === 'telemetry') {
+        setTelemetry((prev) => {
+          const next: SensorTelemetry = { ...prev, ...packet.patch };
+          telemetryRef.current = next;
+
+          // Optional in-app threshold evaluation
+          const th = thresholdsRef.current;
+          if (th.evaluateInApp) {
+            if (next.lightLux != null && next.lightLux < th.darkBelowLux) {
+              handleIncomingEvent('DRK', `Licht ${Math.round(next.lightLux)} lx`);
+            } else if (next.lightLux != null && next.lightLux > th.brightAboveLux) {
+              handleIncomingEvent('BRT', `Licht ${Math.round(next.lightLux)} lx`);
+            }
+            if (next.temperatureC != null && next.temperatureC > th.tempAboveC) {
+              handleIncomingEvent('TMP', `Temp ${next.temperatureC.toFixed(1)} °C`);
+            }
+            if (next.humidityPct != null && next.humidityPct > th.humidityAbovePct) {
+              handleIncomingEvent('HUM', `Feuchte ${Math.round(next.humidityPct)} %`);
+            }
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (packet.kind === 'battery') {
+        setTelemetry((prev) => ({
+          ...prev,
+          batteryPct: packet.batteryPct,
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+    },
+    [handleIncomingEvent]
+  );
+
+  const connectToDevice = useCallback(
+    async (deviceId: string, fallbackName: string) => {
+      setBleError(null);
+      setConnectionState('connecting');
+      try {
+        const res = await xdkBle.connect(deviceId, handlePacket, () => {
+          setConnectionState('disconnected');
+          appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
+        });
+        setConnectedDeviceName(res.name || fallbackName);
+        setConnectionState('connected');
+        setSettings((prev) => {
+          const next = {
+            ...prev,
+            demoMode: false,
+            lastDeviceId: res.id,
+            lastDeviceName: res.name || fallbackName,
+          };
+          void saveSettings(next);
+          return next;
+        });
+        appendLog('ble', `Verbunden: ${res.name}`, `BLE ID: ${res.id}`, true);
+        // Request initial sensor reading
+        try {
+          await xdkBle.sendCommand('PING');
+        } catch {
+          // ignore
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Verbindung fehlgeschlagen';
+        setBleError(msg);
+        setConnectionState('disconnected');
+        appendLog('error', 'BLE-Verbindung fehlgeschlagen', msg, false);
+      }
+    },
+    [appendLog, handlePacket]
+  );
 
   // Initial load from AsyncStorage
   useEffect(() => {
@@ -164,231 +293,95 @@ function MainApp() {
       const data = await loadAllData();
       if (!mounted) return;
       setSettings(data.settings);
-      setButtons(data.buttons);
-      setMacros(data.macros);
-      setSchedules(data.schedules);
+      setRules(data.rules);
+      setThresholds(data.thresholds);
       setLogs(data.logs);
+      setConnectedDeviceName(data.settings.lastDeviceName || 'XDK_REMOTE');
       settingsRef.current = data.settings;
+      rulesRef.current = data.rules;
+      thresholdsRef.current = data.thresholds;
       setHydrated(true);
+
+      if (
+        !data.settings.demoMode &&
+        data.settings.autoReconnect &&
+        data.settings.lastDeviceId
+      ) {
+        void connectToDevice(
+          data.settings.lastDeviceId,
+          data.settings.lastDeviceName || 'XDK_REMOTE'
+        );
+      }
     })();
+
     return () => {
       mounted = false;
-      if (ledTimerRef.current) clearTimeout(ledTimerRef.current);
+      xdkBle.stopScan();
+      void xdkBle.disconnect();
     };
-  }, []);
+  }, [connectToDevice]);
 
-  // Fetch status once hydrated or when device/mode changes
-  useEffect(() => {
-    if (!hydrated) return;
-    void refreshStatus();
-  }, [hydrated, settings.demoMode, settings.deviceId, refreshStatus]);
-
-  // Auto-refresh interval
-  useEffect(() => {
-    if (!hydrated || settings.autoRefreshSeconds <= 0) return;
-    const id = setInterval(() => {
-      void refreshStatus();
-    }, settings.autoRefreshSeconds * 1000);
-    return () => clearInterval(id);
-  }, [hydrated, settings.autoRefreshSeconds, refreshStatus]);
-
-  const executeCommand = useCallback(
-    async (
-      command: LockCommand,
-      sourceCategory: LogCategory,
-      label: string,
-      color?: string,
-      withHaptic = true
-    ): Promise<boolean> => {
-      if (withHaptic) void triggerHaptic('medium');
-      try {
-        const res = await sendLockCommand(settingsRef.current, command);
-        triggerLedIndicator(command, label, color);
-        appendLog(
-          sourceCategory,
-          label,
-          `Befehl "${command}" gesendet (${res.message})`,
-          true
-        );
-        return true;
-      } catch (err) {
-        if (withHaptic) void triggerHaptic('error');
-        const msg = err instanceof Error ? err.message : 'Unbekannter Fehler';
-        appendLog('error', `${label} fehlgeschlagen`, msg, false);
-        return false;
+  const handleStartScan = useCallback(() => {
+    setBleError(null);
+    setDiscoveredDevices([]);
+    setConnectionState('scanning');
+    xdkBle.startScan(
+      (dev) => {
+        setDiscoveredDevices((prev) => {
+          const exists = prev.some((d) => d.id === dev.id);
+          if (exists) {
+            return prev.map((d) => (d.id === dev.id ? dev : d));
+          }
+          return [...prev, dev];
+        });
+      },
+      (errMsg) => {
+        setBleError(errMsg);
+        setConnectionState('disconnected');
+        appendLog('error', 'BLE-Scan Fehler', errMsg, false);
       }
-    },
-    [appendLog, triggerLedIndicator]
-  );
-
-  const handleTriggerButton = useCallback(
-    async (btn: RemoteButton) => {
-      setSendingButtonId(btn.id);
-      await executeCommand(btn.command, 'button', btn.name, btn.color, btn.haptic);
-      setSendingButtonId(null);
-    },
-    [executeCommand]
-  );
-
-  const stopMacro = useCallback(() => {
-    macroCancelRef.current = true;
-    setRunningMacro(null);
-    appendLog('macro', 'Makro gestoppt', 'Ausführung vom Benutzer abgebrochen.', true);
+    );
   }, [appendLog]);
 
-  const runMacro = useCallback(
-    async (macro: Macro) => {
-      if (macro.steps.length === 0) return;
-      macroCancelRef.current = false;
-      const totalOps = macro.repeatCount * macro.steps.length;
-      let completedOps = 0;
+  const handleStopScan = useCallback(() => {
+    xdkBle.stopScan();
+    setConnectionState('disconnected');
+  }, []);
 
-      for (let r = 1; r <= macro.repeatCount; r++) {
-        for (let sIdx = 0; sIdx < macro.steps.length; sIdx++) {
-          if (macroCancelRef.current) {
-            setRunningMacro(null);
-            return;
-          }
-          const step = macro.steps[sIdx];
-          const progress = totalOps > 0 ? completedOps / totalOps : 0;
+  const handleDisconnect = useCallback(async () => {
+    await xdkBle.disconnect();
+    setConnectionState('disconnected');
+  }, []);
 
-          if (step.type === 'command') {
-            const cmd = step.command ?? 'unlock';
-            setRunningMacro({
-              macroId: macro.id,
-              macroName: macro.name,
-              currentRepeat: r,
-              totalRepeats: macro.repeatCount,
-              currentStepIndex: sIdx,
-              totalSteps: macro.steps.length,
-              statusText: `Sende ${cmd.toUpperCase()}…`,
-              progress,
-            });
-            const ok = await executeCommand(
-              cmd,
-              'macro',
-              `${macro.name} (${r}/${macro.repeatCount})`,
-              getCommandColor(cmd),
-              true
-            );
-            if (!ok) {
-              setRunningMacro(null);
-              return;
-            }
-          } else {
-            const totalDelayMs = Math.max(200, (step.delaySeconds ?? 1) * 1000);
-            const sliceMs = 200;
-            let elapsed = 0;
-            while (elapsed < totalDelayMs) {
-              if (macroCancelRef.current) {
-                setRunningMacro(null);
-                return;
-              }
-              const leftSec = Math.max(0, (totalDelayMs - elapsed) / 1000);
-              setRunningMacro({
-                macroId: macro.id,
-                macroName: macro.name,
-                currentRepeat: r,
-                totalRepeats: macro.repeatCount,
-                currentStepIndex: sIdx,
-                totalSteps: macro.steps.length,
-                statusText: `Pause (${leftSec.toFixed(1)} s)…`,
-                progress: (completedOps + elapsed / totalDelayMs) / totalOps,
-              });
-              await new Promise((res) => setTimeout(res, Math.min(sliceMs, totalDelayMs - elapsed)));
-              elapsed += sliceMs;
-            }
-          }
-          completedOps += 1;
+  const handleSendXdkCommand = useCallback(
+    async (cmd: string, label: string) => {
+      if (settingsRef.current.demoMode && connectionStateRef.current !== 'connected') {
+        void triggerHaptic('light');
+        if (cmd === 'PING') {
+          setTelemetry({
+            temperatureC: Number((21.5 + Math.random() * 4).toFixed(1)),
+            humidityPct: Math.round(42 + Math.random() * 18),
+            lightLux: Math.round(50 + Math.random() * 350),
+            batteryPct: 88,
+            updatedAt: new Date().toISOString(),
+          });
         }
+        appendLog('ble', `Demo: ${label}`, `Befehl "${cmd}" simuliert`, true);
+        return;
       }
 
-      if (!macroCancelRef.current) {
-        setRunningMacro(null);
-        appendLog(
-          'macro',
-          `Makro fertig: ${macro.name}`,
-          `${macro.repeatCount}× Durchläufe abgeschlossen.`,
-          true
-        );
+      try {
+        await xdkBle.sendCommand(cmd);
+        void triggerHaptic('light');
+        appendLog('ble', `XDK Befehl: ${label}`, `Gesendet: "${cmd}"`, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Senden fehlgeschlagen';
+        appendLog('error', `XDK Befehl fehlgeschlagen`, msg, false);
+        Alert.alert('Nicht verbunden', msg);
       }
     },
-    [appendLog, executeCommand]
+    [appendLog]
   );
-
-  const executeTarget = useCallback(
-    async (target: ScheduleTarget, label: string) => {
-      if (target.type === 'command') {
-        await executeCommand(
-          target.command,
-          'timer',
-          label,
-          getCommandColor(target.command),
-          true
-        );
-      } else {
-        const found = macrosRef.current.find((m) => m.id === target.macroId);
-        if (found) {
-          appendLog('timer', `Timer startet Makro`, `${label} → ${found.name}`, true);
-          void runMacro(found);
-        } else {
-          appendLog('error', `Timer-Makro fehlt`, `Makro für "${label}" wurde nicht gefunden.`, false);
-        }
-      }
-    },
-    [appendLog, executeCommand, runMacro]
-  );
-
-  // Countdown tick (every 1s)
-  useEffect(() => {
-    if (!countdown?.active) return;
-    const id = setInterval(() => {
-      setCountdown((prev) => {
-        if (!prev || !prev.active) return null;
-        if (prev.remainingSeconds <= 1) {
-          void executeTarget(prev.target, `Countdown: ${prev.label}`);
-          return null;
-        }
-        return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
-      });
-    }, 1000);
-    return () => clearInterval(id);
-  }, [countdown?.active, executeTarget]);
-
-  // Recurring schedules checker (every 1s)
-  useEffect(() => {
-    if (!hydrated) return;
-    const id = setInterval(() => {
-      const now = new Date();
-      // JS getDay(): 0=Sun..6=Sat -> convert to 0=Mo..6=So
-      const dayIdx = (now.getDay() + 6) % 7;
-      const h = now.getHours();
-      const m = now.getMinutes();
-      const triggerKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${h}:${m}`;
-
-      let changed = false;
-      const nextSchedules = schedulesRef.current.map((item) => {
-        if (
-          item.enabled &&
-          item.hour === h &&
-          item.minute === m &&
-          item.days.includes(dayIdx) &&
-          item.lastTriggeredKey !== triggerKey
-        ) {
-          changed = true;
-          void executeTarget(item.target, `Zeitplan: ${item.name}`);
-          return { ...item, lastTriggeredKey: triggerKey };
-        }
-        return item;
-      });
-
-      if (changed) {
-        setSchedules(nextSchedules);
-        void saveSchedules(nextSchedules);
-      }
-    }, 1000);
-    return () => clearInterval(id);
-  }, [hydrated, executeTarget]);
 
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => {
@@ -398,19 +391,17 @@ function MainApp() {
     });
   }, []);
 
-  const handleSaveButtons = useCallback((next: RemoteButton[]) => {
-    setButtons(next);
-    void saveButtons(next);
+  const handleSaveRules = useCallback((next: ShortcutRule[]) => {
+    setRules(next);
+    void saveRules(next);
   }, []);
 
-  const handleSaveMacros = useCallback((next: Macro[]) => {
-    setMacros(next);
-    void saveMacros(next);
-  }, []);
-
-  const handleSaveSchedules = useCallback((next: ScheduleItem[]) => {
-    setSchedules(next);
-    void saveSchedules(next);
+  const handleUpdateThresholds = useCallback((patch: Partial<SensorThresholds>) => {
+    setThresholds((prev) => {
+      const next = { ...prev, ...patch };
+      void saveThresholds(next);
+      return next;
+    });
   }, []);
 
   const handleClearLogs = useCallback(() => {
@@ -419,25 +410,22 @@ function MainApp() {
   }, []);
 
   const handleResetDefaults = useCallback(async () => {
-    macroCancelRef.current = true;
-    setRunningMacro(null);
-    setCountdown(null);
+    await xdkBle.disconnect();
     await resetAllData();
+    setConnectionState('disconnected');
     setSettings(DEFAULT_SETTINGS);
-    setButtons(DEFAULT_BUTTONS);
-    setMacros(DEFAULT_MACROS);
-    setSchedules(DEFAULT_SCHEDULES);
+    setRules(DEFAULT_RULES);
+    setThresholds(DEFAULT_THRESHOLDS);
     setLogs([]);
-    settingsRef.current = DEFAULT_SETTINGS;
-    void refreshStatus();
-  }, [refreshStatus]);
+    setLastEvent(null);
+  }, []);
 
   if (!hydrated) {
     return (
       <SafeAreaView style={styles.loadingScreen}>
         <StatusBar style="light" />
         <ActivityIndicator size="large" color={COLORS.primary} />
-        <Text style={styles.loadingText}>LockLED Remote wird geladen…</Text>
+        <Text style={styles.loadingText}>XDK Shortcut Remote wird geladen…</Text>
       </SafeAreaView>
     );
   }
@@ -446,28 +434,58 @@ function MainApp() {
     <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
       <StatusBar style="light" />
 
-      {/* App Header */}
+      {/* Top Header */}
       <View style={styles.topBar}>
         <View style={styles.brandRow}>
           <View style={styles.brandIcon}>
-            <Ionicons name="bulb" size={18} color={COLORS.success} />
+            <Ionicons name="hardware-chip" size={18} color={COLORS.primary} />
           </View>
           <View>
-            <Text style={styles.brandTitle}>LockLED Remote</Text>
+            <Text style={styles.brandTitle}>XDK Shortcut Remote</Text>
             <Text style={styles.brandSub}>
-              {settings.demoMode ? 'Demo-Simulator' : settings.deviceName || 'SwitchBot Cloud'}
+              {settings.demoMode
+                ? 'Demo-Simulator'
+                : connectionState === 'connected'
+                ? `BLE: ${connectedDeviceName}`
+                : 'Bosch XDK 110 • Getrennt'}
             </Text>
           </View>
         </View>
 
-        {(runningMacro || countdown?.active) && (
-          <View style={styles.activePill}>
-            <View style={styles.activePillDot} />
-            <Text style={styles.activePillText}>
-              {runningMacro ? 'Makro aktiv' : 'Timer aktiv'}
-            </Text>
-          </View>
-        )}
+        <View
+          style={[
+            styles.statusDotPill,
+            {
+              backgroundColor:
+                connectionState === 'connected'
+                  ? COLORS.successSoft
+                  : settings.demoMode
+                  ? COLORS.warningSoft
+                  : COLORS.surfaceAlt,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.statusDot,
+              {
+                backgroundColor:
+                  connectionState === 'connected'
+                    ? COLORS.success
+                    : settings.demoMode
+                    ? COLORS.warning
+                    : COLORS.textMuted,
+              },
+            ]}
+          />
+          <Text style={styles.statusDotText}>
+            {connectionState === 'connected'
+              ? 'Live'
+              : settings.demoMode
+              ? 'Demo'
+              : 'Offline'}
+          </Text>
+        </View>
       </View>
 
       {/* Active Screen */}
@@ -475,73 +493,57 @@ function MainApp() {
         {activeTab === 'remote' && (
           <RemoteScreen
             settings={settings}
-            status={status}
-            statusLoading={statusLoading}
-            buttons={buttons}
-            ledPulse={ledPulse}
-            sendingButtonId={sendingButtonId}
-            onTriggerButton={handleTriggerButton}
-            onSaveButtons={handleSaveButtons}
-            onRefreshStatus={refreshStatus}
+            connectionState={connectionState}
+            connectedDeviceName={connectedDeviceName}
+            rules={rules}
+            lastEvent={lastEvent}
+            onSaveRules={handleSaveRules}
+            onTestRule={(rule) => void executeRule(rule, true)}
+            onToggleGlobal={(v) => handleUpdateSettings({ globalShortcutEnabled: v })}
+            onGoConnect={() => setActiveTab('connect')}
           />
         )}
-        {activeTab === 'macros' && (
-          <MacrosScreen
-            macros={macros}
-            runningMacro={runningMacro}
-            onSaveMacros={handleSaveMacros}
-            onRunMacro={runMacro}
-            onStopMacro={stopMacro}
+        {activeTab === 'sensors' && (
+          <SensorsScreen
+            demoMode={settings.demoMode}
+            telemetry={telemetry}
+            thresholds={thresholds}
+            onUpdateThresholds={handleUpdateThresholds}
+            onSimulateEvent={(code) => handleIncomingEvent(code, 'Simulator')}
+            onRequestPing={() => void handleSendXdkCommand('PING', 'Sensor-Ping')}
           />
         )}
-        {activeTab === 'timer' && (
-          <TimerScreen
-            macros={macros}
-            countdown={countdown}
-            schedules={schedules}
-            onStartCountdown={(seconds, target, label) =>
-              setCountdown({
-                active: true,
-                remainingSeconds: seconds,
-                totalSeconds: seconds,
-                target,
-                label,
-              })
-            }
-            onCancelCountdown={() => setCountdown(null)}
-            onSaveSchedules={handleSaveSchedules}
+        {activeTab === 'connect' && (
+          <ConnectScreen
+            settings={settings}
+            connectionState={connectionState}
+            connectedDeviceName={connectedDeviceName}
+            discoveredDevices={discoveredDevices}
+            bleError={bleError}
+            onStartScan={handleStartScan}
+            onStopScan={handleStopScan}
+            onConnectDevice={(dev) => void connectToDevice(dev.id, dev.name)}
+            onDisconnect={() => void handleDisconnect()}
+            onSendXdkCommand={(cmd, lbl) => void handleSendXdkCommand(cmd, lbl)}
+            onUpdateSettings={handleUpdateSettings}
           />
         )}
-        {activeTab === 'status' && (
-          <StatusScreen
-            status={status}
-            statusLoading={statusLoading}
-            autoRefreshSeconds={settings.autoRefreshSeconds}
-            logs={logs}
-            onRefreshStatus={refreshStatus}
-            onChangeAutoRefresh={(sec: AutoRefreshInterval) =>
-              handleUpdateSettings({ autoRefreshSeconds: sec })
-            }
-            onClearLogs={handleClearLogs}
-          />
+        {activeTab === 'log' && (
+          <LogScreen logs={logs} onClearLogs={handleClearLogs} />
         )}
         {activeTab === 'setup' && (
           <SetupScreen
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
-            onResetDefaults={handleResetDefaults}
-            onRefreshStatus={refreshStatus}
+            onResetDefaults={() => void handleResetDefaults()}
           />
         )}
       </View>
 
-      {/* Bottom Tab Bar (5 Tabs) */}
+      {/* Bottom 5-Tab Bar */}
       <View style={styles.tabBar}>
         {TABS.map((t) => {
           const active = activeTab === t.key;
-          const showDot =
-            (t.key === 'macros' && Boolean(runningMacro)) ||
-            (t.key === 'timer' && Boolean(countdown?.active));
           return (
             <TouchableOpacity
               key={t.key}
@@ -552,14 +554,11 @@ function MainApp() {
               style={styles.tabItem}
               activeOpacity={0.75}
             >
-              <View style={styles.tabIconWrap}>
-                <Ionicons
-                  name={active ? t.activeIcon : t.icon}
-                  size={22}
-                  color={active ? COLORS.primary : COLORS.textMuted}
-                />
-                {showDot && <View style={styles.tabBadgeDot} />}
-              </View>
+              <Ionicons
+                name={active ? t.activeIcon : t.icon}
+                size={22}
+                color={active ? COLORS.primary : COLORS.textMuted}
+              />
               <Text
                 style={[
                   styles.tabLabel,
@@ -609,28 +608,22 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 10,
-    backgroundColor: COLORS.successSoft,
+    backgroundColor: COLORS.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
   },
   brandTitle: { color: COLORS.text, fontSize: 16, fontWeight: '800' },
   brandSub: { color: COLORS.textMuted, fontSize: 11 },
-  activePill: {
+  statusDotPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: COLORS.primarySoft,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
   },
-  activePillDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    backgroundColor: COLORS.cyan,
-  },
-  activePillText: { color: COLORS.cyan, fontSize: 11, fontWeight: '700' },
+  statusDot: { width: 7, height: 7, borderRadius: 4 },
+  statusDotText: { color: COLORS.text, fontSize: 11, fontWeight: '700' },
   content: { flex: 1 },
   tabBar: {
     flexDirection: 'row',
@@ -645,16 +638,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 3,
-  },
-  tabIconWrap: { position: 'relative' },
-  tabBadgeDot: {
-    position: 'absolute',
-    top: -2,
-    right: -4,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: COLORS.cyan,
   },
   tabLabel: { color: COLORS.textMuted, fontSize: 11, fontWeight: '600' },
 });

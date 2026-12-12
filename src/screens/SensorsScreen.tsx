@@ -12,6 +12,7 @@ import { COLORS } from '../theme';
 import {
   AppSettings,
   BleConnectionState,
+  HardwareButtonAlarmAction,
   SensorTelemetry,
 } from '../types';
 
@@ -24,10 +25,22 @@ interface SensorsScreenProps {
   onToggleMotionAlarm: (enabled: boolean) => void;
   onToggleMotionNotify: (enabled: boolean) => void;
   onChangeSensitivity: (mg: number) => void;
+  onChangeButtonAlarmAction: (button: 1 | 2, action: HardwareButtonAlarmAction) => void;
   onClearMotionAlert: () => void;
   onRequestPing: () => void;
   onGoConnect: () => void;
 }
+
+const BUTTON_ALARM_OPTIONS: {
+  key: HardwareButtonAlarmAction;
+  label: string;
+  activeColor: string;
+}[] = [
+  { key: 'arm', label: 'Ein', activeColor: COLORS.danger },
+  { key: 'disarm', label: 'Aus', activeColor: COLORS.success },
+  { key: 'toggle', label: 'Wechsel', activeColor: COLORS.primary },
+  { key: 'none', label: 'Inaktiv', activeColor: COLORS.textSecondary },
+];
 
 const SENSITIVITY_PRESETS = [
   { label: 'Extrem', mg: 100, hint: 'leichtes Antippen' },
@@ -49,6 +62,7 @@ export function SensorsScreen({
   onToggleMotionAlarm,
   onToggleMotionNotify,
   onChangeSensitivity,
+  onChangeButtonAlarmAction,
   onClearMotionAlert,
   onRequestPing,
   onGoConnect,
@@ -202,6 +216,81 @@ export function SensorsScreen({
               <Text style={styles.fineBtnText}>Unempfindlicher</Text>
               <Ionicons name="add" size={16} color={COLORS.text} />
             </TouchableOpacity>
+          </View>
+
+          {/* Hardware Buttons (B1 & B2) Alarm Mapping */}
+          <View style={styles.hwSection}>
+            <Text style={styles.subLabel}>XDK-Tasten (Alarm direkt am Gerät)</Text>
+
+            <View style={styles.hwRow}>
+              <View style={styles.hwBadge}>
+                <Text style={styles.hwBadgeText}>B1</Text>
+              </View>
+              <View style={styles.hwPills}>
+                {BUTTON_ALARM_OPTIONS.map((opt) => {
+                  const active = (settings.button1AlarmAction ?? 'arm') === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={`b1-${opt.key}`}
+                      onPress={() => onChangeButtonAlarmAction(1, opt.key)}
+                      style={[
+                        styles.hwPill,
+                        active && {
+                          backgroundColor: `${opt.activeColor}26`,
+                          borderColor: opt.activeColor,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.hwPillText,
+                          active && { color: opt.activeColor, fontWeight: '800' },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.hwRow}>
+              <View style={styles.hwBadge}>
+                <Text style={styles.hwBadgeText}>B2</Text>
+              </View>
+              <View style={styles.hwPills}>
+                {BUTTON_ALARM_OPTIONS.map((opt) => {
+                  const active = (settings.button2AlarmAction ?? 'disarm') === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={`b2-${opt.key}`}
+                      onPress={() => onChangeButtonAlarmAction(2, opt.key)}
+                      style={[
+                        styles.hwPill,
+                        active && {
+                          backgroundColor: `${opt.activeColor}26`,
+                          borderColor: opt.activeColor,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.hwPillText,
+                          active && { color: opt.activeColor, fontWeight: '800' },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+
+            <Text style={styles.hwHint}>
+              Kurz drücken am XDK steuert den Alarm direkt (auch ohne iPhone-Verbindung).
+            </Text>
           </View>
         </View>
 
@@ -504,6 +593,41 @@ const styles = StyleSheet.create({
   },
   fineBtnText: { color: COLORS.textSecondary, fontSize: 11, fontWeight: '700' },
   fineVal: { color: COLORS.primary, fontSize: 13, fontWeight: '800', minWidth: 64, textAlign: 'center' },
+  hwSection: {
+    marginTop: 14,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  hwRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  hwBadge: {
+    width: 34,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: COLORS.surfaceAlt,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hwBadgeText: { color: COLORS.text, fontSize: 12, fontWeight: '800' },
+  hwPills: { flex: 1, flexDirection: 'row', gap: 6 },
+  hwPill: {
+    flex: 1,
+    paddingVertical: 6,
+    borderRadius: 9,
+    backgroundColor: COLORS.surfaceAlt,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+  },
+  hwPillText: { color: COLORS.textSecondary, fontSize: 11, fontWeight: '700' },
+  hwHint: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',

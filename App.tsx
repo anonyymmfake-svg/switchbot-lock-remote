@@ -28,7 +28,7 @@ import {
   runAppleShortcut,
   triggerWebhook,
 } from './src/services/shortcuts';
-import { ParsedXdkPacket, xdkBle } from './src/services/xdkBle';
+import { encodeButtonAlarmCommand, ParsedXdkPacket, xdkBle } from './src/services/xdkBle';
 import {
   loadAllData,
   resetAllData,
@@ -42,6 +42,7 @@ import {
   AppSettings,
   BleConnectionState,
   BleDiscoveredDevice,
+  HardwareButtonAlarmAction,
   IoniconName,
   LastEventBanner,
   LogCategory,
@@ -119,6 +120,7 @@ function MainApp() {
 
   const cooldownMapRef = useRef<Record<string, number>>({});
   const lastMotionNotifAtRef = useRef<number>(0);
+  const lastXdkAlarmSyncAtRef = useRef<number>(0);
   const appStateRef = useRef(AppState.currentState);
 
   const visibleTabs = useMemo(
@@ -323,6 +325,42 @@ function MainApp() {
         }
       }
 
+      // Hardware Button 1 / 2 -> Alarm action fallback (for Demo mode or older XDK firmware without A:1/A:0)
+      if (code === 'B1S' || code === 'B2S') {
+        const recentXdkSync = Date.now() - lastXdkAlarmSyncAtRef.current < 800;
+        if (!recentXdkSync) {
+          const action =
+            code === 'B1S'
+              ? settingsRef.current.button1AlarmAction ?? 'arm'
+              : settingsRef.current.button2AlarmAction ?? 'disarm';
+          if (action !== 'none') {
+            const nextArmed =
+              action === 'arm'
+                ? true
+                : action === 'disarm'
+                ? false
+                : !settingsRef.current.motionAlarmEnabled;
+            if (nextArmed !== settingsRef.current.motionAlarmEnabled) {
+              setSettings((prev) => {
+                const next = { ...prev, motionAlarmEnabled: nextArmed };
+                void saveSettings(next);
+                return next;
+              });
+              void triggerHaptic('medium');
+              appendLog(
+                'button',
+                nextArmed ? 'Bewegungsalarm eingeschaltet' : 'Bewegungsalarm ausgeschaltet',
+                `Ausgelöst über ${code === 'B1S' ? 'Taste 1 (B1)' : 'Taste 2 (B2)'}`,
+                true
+              );
+              if (connectionStateRef.current === 'connected') {
+                void xdkBle.sendCommand(nextArmed ? 'M:1' : 'M:0').catch(() => {});
+              }
+            }
+          }
+        }
+      }
+
       // Shortcuts/Webhooks only run when the user enabled the Shortcuts feature in Setup
       if (
         !settingsRef.current.shortcutsFeatureEnabled ||
@@ -370,21 +408,51 @@ function MainApp() {
           batteryPct: packet.batteryPct,
           updatedAt: new Date().toISOString(),
         }));
+        return;
+      }
+
+      if (packet.kind === 'alarmState') {
+        lastXdkAlarmSyncAtRef.current = Date.now();
+        const prevArmed = settingsRef.current.motionAlarmEnabled;
+        if (prevArmed !== packet.armed) {
+          setSettings((prev) => {
+            const next = { ...prev, motionAlarmEnabled: packet.armed };
+            void saveSettings(next);
+            return next;
+          });
+          void triggerHaptic('medium');
+          appendLog(
+            'button',
+            packet.armed ? 'Bewegungsalarm eingeschaltet' : 'Bewegungsalarm ausgeschaltet',
+            'Direkt über XDK-Taste umgeschaltet',
+            true
+          );
+        }
       }
     },
-    [handleIncomingEvent]
+    [appendLog, handleIncomingEvent]
   );
 
-  const syncAlarmConfigToXdk = useCallback(async (armed: boolean, sensitivityMg: number) => {
-    if (connectionStateRef.current !== 'connected') return;
-    try {
-      await xdkBle.sendCommand(armed ? 'M:1' : 'M:0');
-      await new Promise((r) => setTimeout(r, 150));
-      await xdkBle.sendCommand(`S:${Math.round(sensitivityMg)}`);
-    } catch {
-      // ignore sync errors
-    }
-  }, []);
+  const syncAlarmConfigToXdk = useCallback(
+    async (
+      armed: boolean,
+      sensitivityMg: number,
+      b1Action: HardwareButtonAlarmAction,
+      b2Action: HardwareButtonAlarmAction
+    ) => {
+      if (connectionStateRef.current !== 'connected') return;
+      try {
+        await xdkBle.sendCommand(armed ? 'M:1' : 'M:0');
+        await new Promise((r) => setTimeout(r, 150));
+        await xdkBle.sendCommand(`S:${Math.round(sensitivityMg)}`);
+        await new Promise((r) => setTimeout(r, 150));
+        await xdkBle.sendCommand(encodeButtonAlarmCommand(b1Action, b2Action));
+      } catch {
+        // ignore sync errors
+      }
+    },
+    []
+  );
 
   const connectToDevice = useCallback(
     async (deviceId: string, fallbackName: string) => {
@@ -421,10 +489,12 @@ function MainApp() {
           return next;
         });
         appendLog('ble', `Verbunden: ${res.name}`, `BLE ID: ${res.id}`, true);
-        // Sync motion alarm state + sensitivity & request fresh sensors
+        // Sync motion alarm state + sensitivity + button mapping & request fresh sensors
         await syncAlarmConfigToXdk(
           settingsRef.current.motionAlarmEnabled,
-          settingsRef.current.motionSensitivityMg
+          settingsRef.current.motionSensitivityMg,
+          settingsRef.current.button1AlarmAction ?? 'arm',
+          settingsRef.current.button2AlarmAction ?? 'disarm'
         );
         try {
           await xdkBle.sendCommand('PING');
@@ -571,6 +641,25 @@ function MainApp() {
     [handleSendXdkCommand, handleUpdateSettings]
   );
 
+  const handleChangeButtonAlarmAction = useCallback(
+    (button: 1 | 2, action: HardwareButtonAlarmAction) => {
+      const nextB1 =
+        button === 1 ? action : settingsRef.current.button1AlarmAction ?? 'arm';
+      const nextB2 =
+        button === 2 ? action : settingsRef.current.button2AlarmAction ?? 'disarm';
+      handleUpdateSettings(
+        button === 1 ? { button1AlarmAction: action } : { button2AlarmAction: action }
+      );
+      if (connectionStateRef.current === 'connected') {
+        void handleSendXdkCommand(
+          encodeButtonAlarmCommand(nextB1, nextB2),
+          `Taste ${button} → ${action}`
+        );
+      }
+    },
+    [handleSendXdkCommand, handleUpdateSettings]
+  );
+
   const handleSaveRules = useCallback((next: ShortcutRule[]) => {
     setRules(next);
     void saveRules(next);
@@ -673,6 +762,7 @@ function MainApp() {
             onToggleMotionAlarm={handleToggleMotionAlarm}
             onToggleMotionNotify={(v) => handleUpdateSettings({ motionNotifyOnPhone: v })}
             onChangeSensitivity={handleChangeSensitivity}
+            onChangeButtonAlarmAction={handleChangeButtonAlarmAction}
             onClearMotionAlert={() => setLastMotionAt(null)}
             onRequestPing={() => void handleSendXdkCommand('PING', 'Sensor-Ping')}
             onGoConnect={() => setActiveTab('connect')}

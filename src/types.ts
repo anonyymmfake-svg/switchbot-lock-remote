@@ -24,6 +24,8 @@ export type RuleActionMode = 'shortcut' | 'webhook' | 'both';
 
 export type WebhookMethod = 'GET' | 'POST';
 
+export type HardwareButtonAlarmAction = 'arm' | 'disarm' | 'toggle' | 'none';
+
 export interface ShortcutRule {
   id: string;
   eventCode: XdkEventCode;
@@ -95,6 +97,8 @@ export interface AppSettings {
   motionAlarmEnabled: boolean; // Armed on XDK (M:1 / M:0)
   motionNotifyOnPhone: boolean; // Send iPhone push notification on E:MOV
   motionSensitivityMg: number; // 80..1500 mg (lower = more sensitive)
+  button1AlarmAction: HardwareButtonAlarmAction; // XDK Button 1 short press
+  button2AlarmAction: HardwareButtonAlarmAction; // XDK Button 2 short press
   ntfyTopic: string;
 }
 

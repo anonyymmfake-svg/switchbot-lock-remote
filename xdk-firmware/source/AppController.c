@@ -72,12 +72,17 @@ static TickType_t LastClapEventAt = 0;
 
 static volatile bool SendTelemetryNow = false;
 static volatile bool BlinkOkPending = false;
+static volatile uint8_t AlarmLedFeedback = 0; /* 1=armed (red 2x), 2=disarmed (yellow 2x) */
 static volatile bool MotionAlarmArmed = true;
 static volatile int32_t MotionThresholdMg = 220;
+/* Button short-press alarm actions: 0=none, 1=arm, 2=disarm, 3=toggle */
+static volatile uint8_t Button1AlarmAction = 1;
+static volatile uint8_t Button2AlarmAction = 2;
 
 #if WIFI_ENABLED
 static bool WifiReady = false;
 static char NtfyBodyBuf[96] = { 0 };
+static char NtfyUrlBuf[96] = { 0 };
 
 static WLAN_Setup_T WLANSetupInfo = {
     .IsEnterprise = false,
@@ -123,18 +128,27 @@ static void SendWifiMotionPush(float tempC, int lux, int32_t deltaMg)
         return;
     }
 
+    if (NTFY_TOPIC[0] == '/')
+    {
+        snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "%s", NTFY_TOPIC);
+    }
+    else
+    {
+        snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "/%s", NTFY_TOPIC);
+    }
+
     HTTPRestClient_Post_T postInfo = {
         .Payload = NtfyBodyBuf,
         .PayloadLength = (uint32_t)n,
-        .Url = NTFY_TOPIC,
-        .RequestCustomHeader0 = "Title: Bosch XDK Bewegungsalarm",
-        .RequestCustomHeader1 = "Priority: high",
+        .Url = NtfyUrlBuf,
+        .RequestCustomHeader0 = "Title: Bosch XDK Bewegungsalarm\r\n",
+        .RequestCustomHeader1 = "Priority: high\r\n",
     };
 
     Retcode_T rc = HTTPRestClient_Post(&HttpConfigInfo, &postInfo, 5000U);
     if (rc == RETCODE_OK)
     {
-        printf("WIFI PUSH OK -> http://%s%s\r\n", NTFY_HOST, NTFY_TOPIC);
+        printf("WIFI PUSH OK -> http://%s%s\r\n", NTFY_HOST, NtfyUrlBuf);
     }
     else
     {
@@ -175,6 +189,8 @@ static uint8_t TxCharValue[20] = { 0 };
 static AttInstantiatedAttribute TxCccdAttr;
 static U8 TxCccdMem[16] = { 0 };
 
+static void EnqueueBlePacket(const char *msg);
+
 static void HandleIncomingBleCommand(const uint8_t *rxBuffer, uint8_t rxDataLength)
 {
     if (rxBuffer == NULL || rxDataLength == 0)
@@ -208,6 +224,16 @@ static void HandleIncomingBleCommand(const uint8_t *rxBuffer, uint8_t rxDataLeng
             printf("Motion Threshold set to %ld mg\r\n", (long)MotionThresholdMg);
         }
     }
+    else if (strncmp(cmd, "K:", 2) == 0)
+    {
+        int b1 = -1, b2 = -1;
+        if (sscanf(cmd + 2, "%d,%d", &b1, &b2) == 2)
+        {
+            if (b1 >= 0 && b1 <= 3) { Button1AlarmAction = (uint8_t)b1; }
+            if (b2 >= 0 && b2 <= 3) { Button2AlarmAction = (uint8_t)b2; }
+            printf("Button Alarm Config: B1=%u B2=%u\r\n", (unsigned)Button1AlarmAction, (unsigned)Button2AlarmAction);
+        }
+    }
     else if (strncmp(cmd, "L:OK", 4) == 0)
     {
         BlinkOkPending = true;
@@ -233,6 +259,7 @@ static void HandleIncomingBleCommand(const uint8_t *rxBuffer, uint8_t rxDataLeng
     else if (strncmp(cmd, "PING", 4) == 0)
     {
         SendTelemetryNow = true;
+        EnqueueBlePacket(MotionAlarmArmed ? "A:1" : "A:0");
     }
 }
 
@@ -378,6 +405,30 @@ static void SendBlePacketNow(const char *msg)
     }
 }
 
+static void ApplyButtonAlarmAction(uint8_t action)
+{
+    if (action == 0)
+    {
+        return;
+    }
+    else if (action == 1)
+    {
+        MotionAlarmArmed = true;
+    }
+    else if (action == 2)
+    {
+        MotionAlarmArmed = false;
+    }
+    else if (action == 3)
+    {
+        MotionAlarmArmed = !MotionAlarmArmed;
+    }
+
+    AlarmLedFeedback = MotionAlarmArmed ? 1U : 2U;
+    EnqueueBlePacket(MotionAlarmArmed ? "A:1" : "A:0");
+    printf("Hardware Button -> Motion Alarm %s\r\n", MotionAlarmArmed ? "ARMED" : "DISARMED");
+}
+
 static void Button1Callback(ButtonEvent_T buttonEvent)
 {
     if (buttonEvent == BUTTON_EVENT_PRESSED)
@@ -389,7 +440,15 @@ static void Button1Callback(ButtonEvent_T buttonEvent)
     {
         (void)LED_Off(LED_INBUILT_ORANGE);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button1PressedAt) * portTICK_PERIOD_MS);
-        EnqueueBlePacket(heldMs >= BUTTON_LONG_PRESS_MS ? "E:B1L" : "E:B1S");
+        if (heldMs >= BUTTON_LONG_PRESS_MS)
+        {
+            EnqueueBlePacket("E:B1L");
+        }
+        else
+        {
+            ApplyButtonAlarmAction(Button1AlarmAction);
+            EnqueueBlePacket("E:B1S");
+        }
     }
 }
 
@@ -404,7 +463,15 @@ static void Button2Callback(ButtonEvent_T buttonEvent)
     {
         (void)LED_Off(LED_INBUILT_YELLOW);
         uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - Button2PressedAt) * portTICK_PERIOD_MS);
-        EnqueueBlePacket(heldMs >= BUTTON_LONG_PRESS_MS ? "E:B2L" : "E:B2S");
+        if (heldMs >= BUTTON_LONG_PRESS_MS)
+        {
+            EnqueueBlePacket("E:B2L");
+        }
+        else
+        {
+            ApplyButtonAlarmAction(Button2AlarmAction);
+            EnqueueBlePacket("E:B2S");
+        }
     }
 }
 
@@ -483,6 +550,20 @@ static void AppControllerFire(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(150));
             (void)LED_Off(LED_INBUILT_YELLOW);
             (void)LED_Off(LED_INBUILT_ORANGE);
+        }
+
+        if (AlarmLedFeedback != 0)
+        {
+            uint8_t fb = AlarmLedFeedback;
+            AlarmLedFeedback = 0;
+            LED_T led = (fb == 1U) ? LED_INBUILT_RED : LED_INBUILT_YELLOW;
+            for (int i = 0; i < 2; i++)
+            {
+                (void)LED_On(led);
+                vTaskDelay(pdMS_TO_TICKS(120));
+                (void)LED_Off(led);
+                vTaskDelay(pdMS_TO_TICKS(90));
+            }
         }
 
         while (xQueueReceive(BleTxQueue, &txMsg, 0) == pdTRUE)
@@ -653,6 +734,7 @@ static void AppControllerSetup(void *param1, uint32_t param2)
 #if WIFI_ENABLED
     if (rc == RETCODE_OK)
     {
+        HttpSetupInfo.CmdProcessor = AppCmdProcessor;
         Retcode_T wrc = WLAN_Setup(&WLANSetupInfo);
         if (wrc == RETCODE_OK) { wrc = ServalPAL_Setup(AppCmdProcessor); }
         if (wrc == RETCODE_OK) { wrc = HTTPRestClient_Setup(&HttpSetupInfo); }

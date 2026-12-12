@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   motionAlarmEnabled: true,
   motionNotifyOnPhone: true,
   motionSensitivityMg: 220,
+  button1AlarmAction: 'arm',
+  button2AlarmAction: 'disarm',
   ntfyTopic: 'julius-xdk-alarm-7391',
 };
 

@@ -2,6 +2,7 @@ import { BleManager, Characteristic, Device, Subscription } from 'react-native-b
 import { Platform } from 'react-native';
 import {
   BleDiscoveredDevice,
+  HardwareButtonAlarmAction,
   SensorTelemetry,
   XdkEventCode,
 } from '../types';
@@ -34,7 +35,22 @@ export type ParsedXdkPacket =
   | { kind: 'event'; code: XdkEventCode; raw: string }
   | { kind: 'telemetry'; patch: Partial<SensorTelemetry>; raw: string }
   | { kind: 'battery'; batteryPct: number; raw: string }
+  | { kind: 'alarmState'; armed: boolean; raw: string }
   | { kind: 'unknown'; raw: string };
+
+const BUTTON_ACTION_TO_CODE: Record<HardwareButtonAlarmAction, number> = {
+  none: 0,
+  arm: 1,
+  disarm: 2,
+  toggle: 3,
+};
+
+export function encodeButtonAlarmCommand(
+  b1: HardwareButtonAlarmAction,
+  b2: HardwareButtonAlarmAction
+): string {
+  return `K:${BUTTON_ACTION_TO_CODE[b1] ?? 1},${BUTTON_ACTION_TO_CODE[b2] ?? 2}`;
+}
 
 /**
  * Compact <=20 byte ASCII protocol for XDK 110 BLE 4.0:
@@ -91,6 +107,17 @@ export function parseXdkPacket(rawInput: string): ParsedXdkPacket {
       return {
         kind: 'battery',
         batteryPct: Math.max(0, Math.min(100, pct)),
+        raw,
+      };
+    }
+  }
+
+  if (raw.startsWith('A:')) {
+    const flag = raw.slice(2).trim();
+    if (flag === '1' || flag === '0') {
+      return {
+        kind: 'alarmState',
+        armed: flag === '1',
         raw,
       };
     }

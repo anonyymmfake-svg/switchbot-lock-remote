@@ -135,6 +135,9 @@ function MainApp() {
   const lastXdkAlarmSyncAtRef = useRef<number>(0);
   const manualDisconnectRef = useRef<boolean>(false);
   const autoReconnectingRef = useRef<boolean>(false);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const tryAutoReconnectRef = useRef<() => Promise<void>>(async () => {});
   const appStateRef = useRef(AppState.currentState);
 
   const visibleTabs = useMemo(
@@ -575,6 +578,12 @@ function MainApp() {
             setConnectionState('disconnected');
             connectionStateRef.current = 'disconnected';
             appendLog('ble', 'XDK getrennt', 'Bluetooth-Verbindung wurde beendet.', true);
+            if (!manualDisconnectRef.current && settingsRef.current.autoReconnect) {
+              if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+              reconnectTimerRef.current = setTimeout(() => {
+                void tryAutoReconnectRef.current();
+              }, 2200);
+            }
           },
           (debugMsg, isErr) => {
             appendLog(
@@ -678,6 +687,8 @@ function MainApp() {
     }
   }, [connectToDevice]);
 
+  tryAutoReconnectRef.current = tryAutoReconnect;
+
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -744,13 +755,17 @@ function MainApp() {
 
   const handleDisconnect = useCallback(async () => {
     manualDisconnectRef.current = true;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     await xdkBle.disconnect();
     setConnectionState('disconnected');
     connectionStateRef.current = 'disconnected';
   }, []);
 
   const handleSendXdkCommand = useCallback(
-    async (cmd: string, label: string) => {
+    async (cmd: string, label: string, silentError = false) => {
       if (settingsRef.current.demoMode && connectionStateRef.current !== 'connected') {
         void triggerHaptic('light');
         if (cmd === 'PING') {
@@ -776,10 +791,26 @@ function MainApp() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Senden fehlgeschlagen';
         appendLog('error', 'XDK Befehl fehlgeschlagen', msg, false);
-        Alert.alert('Nicht verbunden', msg);
+        if (!silentError) {
+          Alert.alert('Nicht verbunden', msg);
+        }
       }
     },
     [appendLog]
+  );
+
+  const scheduleDebouncedCommand = useCallback(
+    (key: string, cmd: string, label: string, delayMs = 260) => {
+      const existing = debounceTimersRef.current[key];
+      if (existing) clearTimeout(existing);
+      debounceTimersRef.current[key] = setTimeout(() => {
+        delete debounceTimersRef.current[key];
+        if (connectionStateRef.current === 'connected') {
+          void handleSendXdkCommand(cmd, label, true);
+        }
+      }, delayMs);
+    },
+    [handleSendXdkCommand]
   );
 
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -796,7 +827,8 @@ function MainApp() {
       if (connectionStateRef.current === 'connected') {
         void handleSendXdkCommand(
           enabled ? 'M:1' : 'M:0',
-          enabled ? 'Bewegungsalarm scharf' : 'Bewegungsalarm aus'
+          enabled ? 'Bewegungsalarm scharf' : 'Bewegungsalarm aus',
+          true
         );
       }
     },
@@ -806,11 +838,9 @@ function MainApp() {
   const handleChangeSensitivity = useCallback(
     (mg: number) => {
       handleUpdateSettings({ motionSensitivityMg: mg });
-      if (connectionStateRef.current === 'connected') {
-        void handleSendXdkCommand(`S:${mg}`, `Empfindlichkeit ${mg} mg`);
-      }
+      scheduleDebouncedCommand('motion_sens', `S:${mg}`, `Empfindlichkeit ${mg} mg`);
     },
-    [handleSendXdkCommand, handleUpdateSettings]
+    [handleUpdateSettings, scheduleDebouncedCommand]
   );
 
   const handleToggleNoiseAlarm = useCallback(
@@ -820,7 +850,8 @@ function MainApp() {
       if (connectionStateRef.current === 'connected') {
         void handleSendXdkCommand(
           encodeNoiseAlarmCommand(enabled, mv),
-          enabled ? 'Geräusch-Alarm aktiv' : 'Geräusch-Alarm aus'
+          enabled ? 'Geräusch-Alarm aktiv' : 'Geräusch-Alarm aus',
+          true
         );
       }
     },
@@ -831,14 +862,13 @@ function MainApp() {
     (mv: number) => {
       const enabled = Boolean(settingsRef.current.noiseAlarmEnabled);
       handleUpdateSettings({ noiseThresholdMv: mv });
-      if (connectionStateRef.current === 'connected') {
-        void handleSendXdkCommand(
-          encodeNoiseAlarmCommand(enabled, mv),
-          `Geräusch-Schwelle ${mv} mV`
-        );
-      }
+      scheduleDebouncedCommand(
+        'noise_thresh',
+        encodeNoiseAlarmCommand(enabled, mv),
+        `Geräusch-Schwelle ${mv} mV`
+      );
     },
-    [handleSendXdkCommand, handleUpdateSettings]
+    [handleUpdateSettings, scheduleDebouncedCommand]
   );
 
   const handleToggleLightAlarm = useCallback(
@@ -849,7 +879,8 @@ function MainApp() {
       if (connectionStateRef.current === 'connected') {
         void handleSendXdkCommand(
           encodeLightAlarmCommand(enabled, mode, lux),
-          enabled ? 'Licht-Alarm aktiv' : 'Licht-Alarm aus'
+          enabled ? 'Licht-Alarm aktiv' : 'Licht-Alarm aus',
+          true
         );
       }
     },
@@ -864,7 +895,8 @@ function MainApp() {
       if (connectionStateRef.current === 'connected') {
         void handleSendXdkCommand(
           encodeLightAlarmCommand(enabled, mode, lux),
-          `Licht-Alarm Modus: ${mode}`
+          `Licht-Alarm Modus: ${mode}`,
+          true
         );
       }
     },
@@ -876,14 +908,13 @@ function MainApp() {
       const enabled = Boolean(settingsRef.current.lightAlarmEnabled);
       const mode = settingsRef.current.lightAlarmMode ?? 'both';
       handleUpdateSettings({ lightThresholdLux: lux });
-      if (connectionStateRef.current === 'connected') {
-        void handleSendXdkCommand(
-          encodeLightAlarmCommand(enabled, mode, lux),
-          `Licht-Grenze ${lux} lx`
-        );
-      }
+      scheduleDebouncedCommand(
+        'light_thresh',
+        encodeLightAlarmCommand(enabled, mode, lux),
+        `Licht-Grenze ${lux} lx`
+      );
     },
-    [handleSendXdkCommand, handleUpdateSettings]
+    [handleUpdateSettings, scheduleDebouncedCommand]
   );
 
   const handleChangeButtonGestureAction = useCallback(
@@ -893,14 +924,14 @@ function MainApp() {
         [gestureKey]: action,
       };
       handleUpdateSettings({ [gestureKey]: action });
-      if (connectionStateRef.current === 'connected') {
-        void handleSendXdkCommand(
-          encodeButtonAlarmCommand(nextSettings),
-          `Tasten-Geste aktualisiert`
-        );
-      }
+      scheduleDebouncedCommand(
+        'btn_gestures',
+        encodeButtonAlarmCommand(nextSettings),
+        `Tasten-Geste aktualisiert`,
+        150
+      );
     },
-    [handleSendXdkCommand, handleUpdateSettings]
+    [handleUpdateSettings, scheduleDebouncedCommand]
   );
 
   const handleSaveRules = useCallback((next: ShortcutRule[]) => {

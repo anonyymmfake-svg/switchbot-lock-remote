@@ -98,8 +98,14 @@ static volatile uint8_t Btn2DoubleAction = 5;
 static volatile uint8_t Btn2LongAction = 7;
 
 #if WIFI_ENABLED
+typedef struct {
+    char titleHeader[48];
+    char bodyText[96];
+} WifiPushMsg_T;
+
 static bool WifiReady = false;
-static char NtfyBodyBuf[96] = { 0 };
+static QueueHandle_t WifiPushQueue = NULL;
+static xTaskHandle WifiPushTaskHandle = NULL;
 static char NtfyUrlBuf[96] = { 0 };
 
 static WLAN_Setup_T WLANSetupInfo = {
@@ -126,52 +132,70 @@ static HTTPRestClient_Config_T HttpConfigInfo = {
     .RequestMaxDownloadSize = 256U,
 };
 
+static void WifiPushTask(void *pvParameters)
+{
+    BCDS_UNUSED(pvParameters);
+    WifiPushMsg_T msg;
+
+    for (;;)
+    {
+        if (xQueueReceive(WifiPushQueue, &msg, portMAX_DELAY) == pdTRUE)
+        {
+            if (!WifiReady)
+            {
+                continue;
+            }
+
+            if (NTFY_TOPIC[0] == '/')
+            {
+                snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "%s", NTFY_TOPIC);
+            }
+            else
+            {
+                snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "/%s", NTFY_TOPIC);
+            }
+
+            HTTPRestClient_Post_T postInfo = {
+                .Payload = msg.bodyText,
+                .PayloadLength = (uint32_t)strlen(msg.bodyText),
+                .Url = NtfyUrlBuf,
+                .RequestCustomHeader0 = msg.titleHeader,
+                .RequestCustomHeader1 = "Priority: high\r\n",
+            };
+
+            Retcode_T rc = HTTPRestClient_Post(&HttpConfigInfo, &postInfo, 5000U);
+            if (rc == RETCODE_OK)
+            {
+                printf("WIFI PUSH OK -> http://%s%s\r\n", NTFY_HOST, NtfyUrlBuf);
+            }
+            else
+            {
+                printf("WIFI PUSH FAIL: 0x%08X\r\n", (unsigned int)rc);
+            }
+        }
+    }
+}
+
 static void SendWifiAlertPush(const char *titleHeader, const char *bodyText)
 {
-    if (!WifiReady || titleHeader == NULL || bodyText == NULL)
+    if (!WifiReady || WifiPushQueue == NULL || titleHeader == NULL || bodyText == NULL)
     {
         return;
     }
 
-    size_t bodyLen = strlen(bodyText);
-    if (bodyLen == 0)
-    {
-        return;
-    }
-
-    if (NTFY_TOPIC[0] == '/')
-    {
-        snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "%s", NTFY_TOPIC);
-    }
-    else
-    {
-        snprintf(NtfyUrlBuf, sizeof(NtfyUrlBuf), "/%s", NTFY_TOPIC);
-    }
-
-    HTTPRestClient_Post_T postInfo = {
-        .Payload = bodyText,
-        .PayloadLength = (uint32_t)bodyLen,
-        .Url = NtfyUrlBuf,
-        .RequestCustomHeader0 = titleHeader,
-        .RequestCustomHeader1 = "Priority: high\r\n",
-    };
-
-    Retcode_T rc = HTTPRestClient_Post(&HttpConfigInfo, &postInfo, 5000U);
-    if (rc == RETCODE_OK)
-    {
-        printf("WIFI PUSH OK -> http://%s%s\r\n", NTFY_HOST, NtfyUrlBuf);
-    }
-    else
-    {
-        printf("WIFI PUSH FAIL: 0x%08X\r\n", (unsigned int)rc);
-    }
+    WifiPushMsg_T msg;
+    memset(&msg, 0, sizeof(msg));
+    strncpy(msg.titleHeader, titleHeader, sizeof(msg.titleHeader) - 1);
+    strncpy(msg.bodyText, bodyText, sizeof(msg.bodyText) - 1);
+    (void)xQueueSend(WifiPushQueue, &msg, 0);
 }
 
 static void SendWifiMotionPush(float tempC, int lux, int32_t deltaMg)
 {
+    char buf[96];
     int n = snprintf(
-        NtfyBodyBuf,
-        sizeof(NtfyBodyBuf),
+        buf,
+        sizeof(buf),
         "Bosch XDK bewegt! (%ld mg) | %.1f C | %d lx",
         (long)deltaMg,
         tempC,
@@ -179,29 +203,31 @@ static void SendWifiMotionPush(float tempC, int lux, int32_t deltaMg)
     );
     if (n > 0)
     {
-        SendWifiAlertPush("Title: Bosch XDK Bewegungsalarm\r\n", NtfyBodyBuf);
+        SendWifiAlertPush("Title: Bosch XDK Bewegungsalarm\r\n", buf);
     }
 }
 
 static void SendWifiNoisePush(int mv)
 {
+    char buf[96];
     int n = snprintf(
-        NtfyBodyBuf,
-        sizeof(NtfyBodyBuf),
+        buf,
+        sizeof(buf),
         "Lautes Geraeusch am Bosch XDK! (%d mV)",
         mv
     );
     if (n > 0)
     {
-        SendWifiAlertPush("Title: Bosch XDK Geraeusch-Alarm\r\n", NtfyBodyBuf);
+        SendWifiAlertPush("Title: Bosch XDK Geraeusch-Alarm\r\n", buf);
     }
 }
 
 static void SendWifiLightPush(bool turnedOn, int lux)
 {
+    char buf[96];
     int n = snprintf(
-        NtfyBodyBuf,
-        sizeof(NtfyBodyBuf),
+        buf,
+        sizeof(buf),
         turnedOn ? "Licht wurde EINGESCHALTET (%d lx)" : "Licht wurde AUSGESCHALTET (%d lx)",
         lux
     );
@@ -209,7 +235,7 @@ static void SendWifiLightPush(bool turnedOn, int lux)
     {
         SendWifiAlertPush(
             turnedOn ? "Title: Bosch XDK Licht AN\r\n" : "Title: Bosch XDK Licht AUS\r\n",
-            NtfyBodyBuf
+            buf
         );
     }
 }
@@ -909,6 +935,11 @@ static void AppControllerEnable(void *param1, uint32_t param2)
         if (wrc == RETCODE_OK) { wrc = HTTPRestClient_Enable(); }
         if (wrc == RETCODE_OK)
         {
+            WifiPushQueue = xQueueCreate(4U, sizeof(WifiPushMsg_T));
+            if (WifiPushQueue != NULL)
+            {
+                (void)xTaskCreate(WifiPushTask, "WifiPushTask", 1024, NULL, 1, &WifiPushTaskHandle);
+            }
             WifiReady = true;
             printf("WLAN + ntfy.sh Push READY!\r\n");
         }

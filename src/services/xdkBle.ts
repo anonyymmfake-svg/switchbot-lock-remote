@@ -170,6 +170,8 @@ class XdkBleClient {
   private disconnectSub: Subscription | null = null;
   private activeServiceUuid: string = XDK_BLE_SERVICE_UUID;
   private activeRxCharUuid: string = XDK_BLE_RX_CHAR_UUID;
+  private activeRxSupportsNoResp: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
 
   private ensureManager(): BleManager {
     if (Platform.OS === 'web') {
@@ -350,6 +352,7 @@ class XdkBleClient {
       chars.find((c) => c.isWritableWithResponse || c.isWritableWithoutResponse);
     if (rxChar) {
       this.activeRxCharUuid = rxChar.uuid;
+      this.activeRxSupportsNoResp = Boolean(rxChar.isWritableWithoutResponse);
     }
 
     // Monitor all notifiable/indicatable characteristics (including TX 1ed9e2c0)
@@ -398,12 +401,37 @@ class XdkBleClient {
     if (!this.device) {
       throw new Error('Kein Bosch XDK per Bluetooth verbunden.');
     }
-    const b64 = encodeBase64(command);
-    await this.device.writeCharacteristicWithResponseForService(
-      this.activeServiceUuid,
-      this.activeRxCharUuid,
-      b64
-    );
+    const task = this.writeChain.then(async () => {
+      if (!this.device) {
+        throw new Error('Kein Bosch XDK per Bluetooth verbunden.');
+      }
+      const b64 = encodeBase64(command);
+      if (this.activeRxSupportsNoResp) {
+        try {
+          await this.device.writeCharacteristicWithoutResponseForService(
+            this.activeServiceUuid,
+            this.activeRxCharUuid,
+            b64
+          );
+        } catch {
+          await this.device.writeCharacteristicWithResponseForService(
+            this.activeServiceUuid,
+            this.activeRxCharUuid,
+            b64
+          );
+        }
+      } else {
+        await this.device.writeCharacteristicWithResponseForService(
+          this.activeServiceUuid,
+          this.activeRxCharUuid,
+          b64
+        );
+      }
+      // Pace writes gently so EM9301 BLE controller on XDK 110 never overflows
+      await new Promise((r) => setTimeout(r, 110));
+    });
+    this.writeChain = task.catch(() => {});
+    return task;
   }
 
   private cleanupSubscriptions(): void {
